@@ -12,7 +12,7 @@ use cgraph_core::graph::{Direction, NodeIx, NodeKind};
 use cgraph_core::heat::{Heat, momentum, to_f64};
 use cgraph_core::partition::Class;
 use cgraph_core::revert::UndoKind;
-use cgraph_lang::link::EXTERNAL;
+use cgraph_lang::link::{EXTERNAL, too_common};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -824,6 +824,9 @@ pub struct Detail {
     pub children: Vec<HotRow>,
     pub uses: Vec<Link>,
     pub used_by: Vec<Link>,
+    /// A method whose name others share, or that is too common to match on. Calls to it
+    /// through a value are not in `used_by`, because linking them would be a guess.
+    pub calls_may_be_missing: bool,
     /// Everything that could be affected by a change here, by distance.
     pub blast_radius: Vec<u32>,
     pub authors: Vec<AuthorShare>,
@@ -1012,11 +1015,29 @@ impl Model {
             children,
             uses: ordered(uses),
             used_by: ordered(used_by),
+            calls_may_be_missing: self.calls_may_be_missing(n),
             blast_radius,
             authors,
             history,
             in_flight_on,
         }
+    }
+}
+
+impl Model {
+    fn calls_may_be_missing(&self, n: NodeIx) -> bool {
+        let last = |qual: &str| qual.rsplit('.').next().unwrap_or(qual).to_string();
+        let node = self.graph.node(n);
+        let name = last(&node.name);
+        node.kind == NodeKind::Method
+            && (too_common(&name)
+                || self.graph.nodes.iter().enumerate().any(|(i, other)| {
+                    i != n as usize
+                        && other.kind == NodeKind::Method
+                        && other.language == node.language
+                        && other.repo == node.repo
+                        && last(&other.name) == name
+                }))
     }
 }
 

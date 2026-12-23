@@ -371,6 +371,10 @@ impl Out {
             let steps: Vec<String> = d.blast_radius.iter().map(u32::to_string).collect();
             self.line(&format!("  blast radius {total} ({} by distance)", steps.join(" + ")))?;
         }
+        if d.calls_may_be_missing {
+            let note = "  other methods share this name: calls through a value are not linked";
+            self.line(&self.paint(DIM, note))?;
+        }
         for (title, links) in [("Used by", &d.used_by), ("Uses", &d.uses)] {
             if links.is_empty() {
                 continue;

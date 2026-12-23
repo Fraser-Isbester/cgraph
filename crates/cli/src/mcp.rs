@@ -372,6 +372,14 @@ fn impact(m: &Model, symbol: &str, depth: u32) -> Result<String> {
     if affected == 0 {
         writeln!(out, "no users found (dynamic use would not show up here)")?;
     }
+    if detail.calls_may_be_missing {
+        let name = detail.row.name.rsplit('.').next().unwrap_or_default();
+        writeln!(
+            out,
+            "INCOMPLETE: other methods share the name `{name}`, so calls through a value are not \
+             linked. Search the source for `.{name}(` as well."
+        )?;
+    }
     let mut at = 0;
     for r in hood.nodes.iter().filter(|r| r.distance > 0) {
         if r.distance != at {

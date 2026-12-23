@@ -264,6 +264,7 @@ async function detailPanel(id) {
     blast ? section("Blast radius", h("p", {}, `A change here could reach ${count(blast)} ${blast === 1 ? "place" : "places"}.`), steps(d.blast_radius)) : null,
     d.children.length ? section(`Contains (${count(d.children.length)})`, h("ul", { class: "links" }, more(d.children, 12, (c) =>
       h("li", {}, h("i", { class: "dot", style: { background: heatColor(c.dev) } }), node(c.id, c.name), h("span", { class: "dim" }, ` ${c.dev > 0.005 ? c.dev.toFixed(2) : "cold"}`))))) : null,
+    d.calls_may_be_missing ? h("p", { class: "dim" }, "Other methods share this name, so calls to it through a value are not linked.") : null,
     links("Used by", d.used_by), links("Uses", d.uses),
     d.authors.length ? section("People", h("ul", { class: "links" }, more(d.authors, 5, (a) => h("li", {}, a.name, h("span", { class: "dim" }, ` ${count(a.commits)} ${a.commits === 1 ? "commit" : "commits"}`))))) : null,
     d.history.length ? section("History", h("ul", { class: "history" }, more(d.history, 12, (c) =>

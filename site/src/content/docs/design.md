@@ -70,7 +70,8 @@ have the same digest whatever path led to them.
 ## Limits
 
 - Edges are syntactic. Calls through interfaces, callbacks and reflection are missed, and edges
-  matched by name alone are marked `inferred`.
+  matched by name alone are marked `inferred`. When several methods share a name, a call through a
+  value is linked to none of them, and the symbol says its users may be incomplete.
 - Edits made while resolving a conflict in a merge commit are not attributed to anyone.
 - A squash of a deleted or edited branch is one direct commit.
 - Tags and stashes are not looked at. Branches and remote branches are.

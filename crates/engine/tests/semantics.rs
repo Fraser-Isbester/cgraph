@@ -249,3 +249,20 @@ fn empty_and_unborn_repositories() {
     m.map(100);
     m.contention();
 }
+
+#[test]
+fn a_shared_method_name_admits_that_calls_are_missing() {
+    let s = Scratch::new();
+    let class = |name: &str| format!("class {name}:\n    def render(self):\n        return 1\n");
+    let mut files = with(&Files::new(), "a.py", &class("A"));
+    files = with(&files, "use.py", "def show(x):\n    return x.render()\n");
+    let one = s.commit(&[], &files, "one");
+    s.branch("trunk", one);
+    let detail = |m: &Model| m.detail(m.find("A.render").unwrap(), 86_400, 0);
+    let alone = detail(&s.model());
+    assert_eq!((alone.used_by.len(), alone.calls_may_be_missing), (1, false));
+    let two = s.commit(&[one], &with(&files, "b.py", &class("B")), "two");
+    s.branch("trunk", two);
+    let shared = detail(&s.model());
+    assert_eq!((shared.used_by.len(), shared.calls_may_be_missing), (0, true));
+}

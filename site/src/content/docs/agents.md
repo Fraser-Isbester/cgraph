@@ -38,8 +38,9 @@ answer.
 ## What it cannot tell
 
 Edges come from syntax and import rules, not from a compiler. A call through an interface, a
-callback or reflection may be missing, and a match made by name alone says `inferred`. Treat
-`impact` as a strong list of places to look, not as proof that nothing else is affected.
+callback or reflection may be missing, and a match made by name alone says `inferred`. When
+several methods share a name, calls through a value are linked to none of them, and `impact` says
+so. Treat it as a strong list of places to look, not as proof that nothing else is affected.
 
 Uncommitted changes are invisible, because git has no record of them.
 

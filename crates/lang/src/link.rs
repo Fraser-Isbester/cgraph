@@ -800,7 +800,7 @@ impl Linker {
     ) -> Option<(NodeIx, bool)> {
         let language = o.language;
         let guess = |this: &Self, name: &str| {
-            if name.len() < 3 || stdlib::COMMON_METHODS.contains(&name) {
+            if too_common(name) {
                 return None;
             }
             let key = (this.modules[m].repo.clone(), language, name.to_string());
@@ -1094,6 +1094,11 @@ fn enclosing_module(o: &Outline, mut i: usize) -> &str {
         }
     }
     ""
+}
+
+/// Method names that say too little to be matched without knowing the receiver's type.
+pub fn too_common(name: &str) -> bool {
+    name.len() < 3 || stdlib::COMMON_METHODS.contains(&name)
 }
 
 /// The only candidate in the same repository, or failing any there, the only one at all.
