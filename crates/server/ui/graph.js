@@ -130,6 +130,11 @@ void main() {
 
 const SPACING = 8.5;
 const PULSE_SECONDS = 2.4;
+// "Only hot" keeps the fewest symbols that together hold this share of the heat. A share fits a
+// quiet repository as well as a busy one, which no fixed amount of heat does.
+const HOT_SHARE = 0.5;
+// With little going on, half of it is too little to see.
+const HOT_LEAST = 20;
 
 export class GraphView {
   constructor(gl, labels, { onSelect, onHover }) {
@@ -142,6 +147,9 @@ export class GraphView {
     this.halfLife = 14;
     this.lens = "dev";
     this.show = { external: false, other: false };
+    this.onlyHot = false;
+    this.isolated = false; // Only the selection and its direct neighbours. Ends with the selection.
+    this.kept = null; // With either of these: what is drawn. `hot` and `used` say how it came to be.
     this.selected = -1;
     this.hovered = -1;
     this.pulses = new Map();
@@ -170,6 +178,7 @@ export class GraphView {
     this.children = map.nodes.map(() => []);
     map.nodes.forEach((n, i) => { if (n.parent != null) this.children[n.parent].push(i); });
     this.selected = keep ? this.index.get(keep) ?? -1 : -1;
+    this.near = null; // Until it is selected again.
     this.hovered = -1;
     this.time ??= map.latest;
     this.uses = map.nodes.map(() => []);
@@ -190,6 +199,7 @@ export class GraphView {
     this.cellOf = new Int32Array(n).fill(-1);
     this.cells = [];
     this.offsets = new Float32Array(n * 2);
+    this.kept = null; // Its indices are from the previous map.
     nodes.forEach((node, i) => {
       const external = node.kind === "external";
       const isFile = node.kind === "file";
@@ -279,7 +289,21 @@ export class GraphView {
 
   setTime(time) { this.time = time; this.reheat(); }
   setHalfLife(days) { this.halfLife = days; this.peak = undefined; this.reheat(); }
-  setLens(lens) { this.lens = lens; this.reheat(); }
+  setLens(lens) {
+    this.lens = lens;
+    this.reheat();
+    if (this.onlyHot && this.selected < 0) this.fit();
+  }
+  setIsolated(on) {
+    this.isolated = on && this.selected >= 0;
+    this.keep();
+    if (this.isolated) this.fit(); else if (this.selected >= 0) this.lookAt(this.selected);
+  }
+  setOnlyHot(on) {
+    this.onlyHot = on;
+    this.keep();
+    if (this.selected < 0) this.fit();
+  }
   setShow(what, on) {
     this.show[what] = on;
     const before = new Map(this.cells.map((c) => [this.map.nodes[c].id, [this.x[c], this.y[c]]]));
@@ -308,7 +332,30 @@ export class GraphView {
       const c = this.cellOf[i];
       if (c >= 0) this.cellHeat[c] += ci[i] + delta[i];
     }
+    this.keep();
+  }
+
+  /** Work out what is left on the map when only a part of it is wanted. */
+  keep() {
     this.dirty = true;
+    this.kept = null;
+    const around = this.near ? [...this.near].filter(([, d]) => d < 2 || d === 9).map(([i]) => i) : [];
+    const withCells = (list) => new Set(list.flatMap((i) => (this.cellOf[i] >= 0 ? [i, this.cellOf[i]] : [i])));
+    if (this.isolated) { this.kept = { nodes: withCells(around) }; return; }
+    if (!this.onlyHot) return;
+    const heat = (i) => this.ci[i] + this.delta[i];
+    const warm = this.map.nodes.map((_, i) => i).filter((i) => this.kind[i] && heat(i) > 0.01).sort((a, b) => heat(b) - heat(a) || a - b);
+    const enough = warm.reduce((sum, i) => sum + heat(i), 0) * HOT_SHARE;
+    const hot = new Set();
+    let held = 0, last = Infinity;
+    for (const i of warm) {
+      if (held >= enough && hot.size >= HOT_LEAST && heat(i) < last) break; // Equals stay together.
+      hot.add(i); held += heat(i); last = heat(i);
+    }
+    const used = new Set();
+    for (const i of hot) for (const u of this.uses[i]) if (this.kind[u] && this.shown(u) && !hot.has(u)) used.add(u);
+    // Whatever is selected brings its own surroundings, so that links in the panel lead somewhere.
+    this.kept = { nodes: withCells([...hot, ...used, ...around]), hot, used };
   }
 
   heatAt(when) {
@@ -370,9 +417,10 @@ export class GraphView {
       }
       this.roots = new Set(roots);
       for (const r of roots) for (const u of this.uses[r]) if (!this.near.has(u)) this.near.set(u, 9);
-      if (move) this.lookAt(i);
     }
-    this.dirty = true;
+    if (i < 0) this.isolated = false;
+    this.keep();
+    if (move && i >= 0) { if (this.isolated) this.fit(); else this.lookAt(i); }
   }
 
   lookAt(i) {
@@ -384,7 +432,10 @@ export class GraphView {
     this.frameOn(linked.length <= 60 ? [...inside, ...linked] : inside, 70, 3.2);
   }
 
-  fit(animate = true) { this.frameOn(this.cells, 30, 2.5, animate); }
+  fit(animate = true) {
+    const shown = this.kept ? [...this.kept.nodes].filter((i) => this.kind[i] && this.shown(i)) : [];
+    this.frameOn(shown.length ? shown : this.cells, 30, 2.5, animate);
+  }
 
   frameOn(list, pad, most, animate = true) {
     if (!list.length) return;
@@ -419,7 +470,7 @@ export class GraphView {
     const wx = (sx - x) / scale, wy = (sy - y) / scale;
     let best = -1, distance = Infinity, cell = -1;
     for (let i = 0; i < this.kind.length; i++) {
-      if (!this.kind[i] || !this.exists(i)) continue;
+      if (!this.kind[i] || !this.shown(i)) continue;
       const d = Math.hypot(this.x[i] - wx, this.y[i] - wy);
       if (this.kind[i] === 1) { if (d < this.radius[i]) cell = i; continue; }
       const reach = Math.max(this.radius[i] + 2, 7 / scale);
@@ -428,9 +479,9 @@ export class GraphView {
     return best >= 0 ? best : cell;
   }
 
-  exists(i) {
+  shown(i) {
     const born = this.map.nodes[i].born;
-    return born == null || born <= this.time;
+    return (born == null || born <= this.time) && (!this.kept || this.kept.nodes.has(i));
   }
 
   listen() {
@@ -559,7 +610,7 @@ export class GraphView {
         this.x[i], this.y[i],
         cell ? this.radius[i] : this.radius[i] * grow,
         (cell ? this.cellHeat[i] * 0.12 : this.ci[i]) * exposure, cell ? 0 : this.delta[i] * exposure,
-        this.exists(i) ? 1 : 0,
+        this.shown(i) ? 1 : 0,
         cell ? 0 : this.kind[i] === 3 ? 2 : 1, this.map.nodes[i].pending ? 1 : 0, lit(i), cell ? -1 : age,
       );
     };
@@ -572,16 +623,17 @@ export class GraphView {
 
     const { edges } = this.map, rows = [];
     const heatOf = (i) => (this.kind[i] === 1 ? 0 : tone((this.ci[i] + this.delta[i]) * exposure));
-    let list = this.drawn;
+    // How two cold dependencies of hot code are related is beside the point there.
+    const relevant = (s, d) => !this.kept?.hot || this.kept.hot.has(s) || (focus && (this.roots.has(s) || this.roots.has(d)));
+    let list = this.drawn.filter((e) => { const [s, d] = edges[e]; return this.shown(s) && this.shown(d) && relevant(s, d); });
     if (list.length > this.edgeBudget) {
       const own = (i) => focus && (this.roots.has(edges[i][0]) || this.roots.has(edges[i][1]));
-      list = [...list]
+      list = list
         .sort((a, b) => own(b) - own(a) || heatOf(edges[b][1]) - heatOf(edges[a][1]) || a - b)
         .slice(0, this.edgeBudget);
     }
     for (const e of list) {
       const [s, d] = edges[e];
-      if (!this.exists(s) || !this.exists(d)) continue;
       const emphasis = !focus ? 0 : this.roots.has(d) ? 1 : this.roots.has(s) ? 2 : 0;
       if (this.cellOf[s] === this.cellOf[d] && (!emphasis || this.kind[s] === 1 || this.kind[d] === 1)) continue;
       rows.push(this.x[s], this.y[s], this.x[d], this.y[d], heatOf(d), emphasis, (e * 0.618) % 1, 1);
@@ -622,7 +674,7 @@ export class GraphView {
     gl.uniform1f(this.edgeProgram.ratio, r * Math.min(1.1, 0.45 + scale * 0.5));
     gl.uniform1f(this.edgeProgram.clock, (now / 1000) % 1000);
     gl.uniform1f(this.edgeProgram.focus, this.near ? 1 : 0);
-    gl.uniform1f(this.edgeProgram.faint, Math.min(1, Math.max(0.3, 2500 / this.lines.count)));
+    gl.uniform1f(this.edgeProgram.faint, this.kept ? 3 : Math.min(1, Math.max(0.3, 2500 / this.lines.count)));
     gl.uniform1f(this.edgeProgram.motion, this.reduced ? 0 : 1);
     gl.bindVertexArray(this.lines.vao);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 30, this.lines.count);
@@ -666,7 +718,7 @@ export class GraphView {
       c.fillText(text, box[0], sy);
     };
     const mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
-    const visible = (i) => this.kind[i] && this.exists(i) && (!this.near || this.near.has(i) || this.litCells?.has(i));
+    const visible = (i) => this.kind[i] && this.shown(i) && (!this.near || this.near.has(i) || this.litCells?.has(i));
 
     for (const i of [this.hovered, this.selected]) {
       if (i >= 0 && this.kind[i]) {
@@ -681,7 +733,7 @@ export class GraphView {
       for (const i of this.cells) {
         let p = i;
         while (nodes[p].parent != null) p = nodes[p].parent;
-        if (nodes[p].kind !== "repo" || !this.exists(i)) continue;
+        if (nodes[p].kind !== "repo" || !this.shown(i)) continue;
         const g = repos.get(p) ?? [0, 0, 0], m = this.radius[i] ** 2;
         g[0] += this.x[i] * m; g[1] += this.y[i] * m; g[2] += m;
         repos.set(p, g);
@@ -693,7 +745,7 @@ export class GraphView {
       const groups = new Map();
       for (const i of this.cells) {
         const p = nodes[i].parent;
-        if (p == null || !this.exists(i)) continue;
+        if (p == null || !this.shown(i)) continue;
         const g = groups.get(p) ?? [0, 0, 0, Infinity];
         const m = this.radius[i] ** 2;
         g[0] += this.x[i] * m; g[1] += this.y[i] * m; g[2] += m;

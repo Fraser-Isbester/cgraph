@@ -73,6 +73,18 @@ async function tour(base, name) {
   await shot(page, `${name}-map`);
   assert.equal(await page.getByLabel("Half-life").count(), name === "static" ? 0 : 1);
 
+  const drawn = () => page.evaluate(() => { const g = window.cgraph; return g.map.nodes.filter((_, i) => g.kind[i] === 2 && g.shown(i)).map((n) => n.name).sort(); });
+  const all = await drawn();
+  await page.getByRole("button", { name: "Unlanded" }).click();
+  await page.getByLabel("Only hot").check();
+  await page.locator("#focus").waitFor();
+  assert.deepEqual(await drawn(), ["discount", "tax"], "only what the two branches change");
+  await page.getByRole("button", { name: "All branches" }).click();
+  await shot(page, `${name}-hot`);
+  await page.locator("#map").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("h");
+  assert.deepEqual(await drawn(), all);
+
   await page.locator("#search").fill("tax");
   await page.locator("#found li").first().waitFor();
   await page.keyboard.press("Enter");
@@ -80,6 +92,17 @@ async function tour(base, name) {
   await page.getByRole("heading", { name: /^Used by/ }).waitFor();
   assert.match(await page.locator("#panel").innerText(), /checkout/);
   assert.match(await page.locator("#panel").innerText(), /ana\/discount/);
+  await page.getByRole("button", { name: "Focus" }).click();
+  assert.deepEqual(await drawn(), ["checkout", "tax"], "itself and its one caller");
+  await page.locator("#panel").getByRole("link", { name: "checkout" }).click();
+  await page.getByRole("heading", { name: "checkout", exact: true }).waitFor();
+  assert.deepEqual(await drawn(), ["checkout", "tax", "total"], "the focus moves with the selection");
+  await page.keyboard.press("o");
+  assert.deepEqual(await drawn(), all);
+  await page.keyboard.press("o");
+  await page.keyboard.press("Escape");
+  await page.locator(".rank li").first().waitFor();
+  assert.deepEqual(await drawn(), all);
   await shot(page, `${name}-detail`);
 
   await page.getByRole("link", { name: "Hot", exact: true }).click();
@@ -112,6 +135,12 @@ try {
   await page.waitForFunction(() => window.cgraph?.settled);
   commit({ "cart.py": "from price import total, tax\n\ndef checkout(items):\n    return tax(total(items)) + 0\n" }, "Round");
   await page.waitForFunction(() => [...window.cgraph.pulses.keys()].some((i) => window.cgraph.map.nodes[i].name === "checkout"), null, { polling: 50 });
+  // With only that change still warm, "only hot" is that function and the two it calls.
+  await page.getByRole("button", { name: "Trunk" }).click();
+  await page.evaluate(() => window.cgraph.setHalfLife(0.01));
+  await page.getByLabel("Only hot").check();
+  const left = await page.evaluate(() => { const g = window.cgraph; return g.map.nodes.filter((_, i) => g.kind[i] === 2 && g.shown(i)).map((n) => n.name).sort(); });
+  assert.deepEqual(left, ["checkout", "tax", "total"]);
   assert.deepEqual(page.problems, []);
   await page.close();
 

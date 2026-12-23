@@ -26,9 +26,19 @@ the map, the layout included, is the same for everyone looking at the same commi
 | --- | --- |
 | `/` | Find a symbol or file |
 | `f` | Fit everything |
+| `o` | Focus on the selection, or stop |
+| `h` | Only hot, on or off |
 | `+` `-` | Zoom |
 | `Space` | Replay or pause |
 | `Esc` | Clear the selection |
+
+With something selected, **Focus** hides everything except that, what uses it and what it uses. Select
+one of the neighbours to move on from there. `Esc` brings the rest back.
+
+**Only hot** hides everything except the current work: the fewest symbols that together hold half
+of the heat (but at least 20), and what they directly use. It follows the lens, the half-life and the time strip, so with
+**Unlanded** it shows just the work in flight. Nothing moves, and what you select always brings its
+direct neighbours along.
 
 **Packages** adds third-party dependencies. **Other files** adds documents, configuration,
 generated and vendored files, which are left out because they drown the rest. Very large

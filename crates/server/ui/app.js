@@ -125,9 +125,11 @@ function controls() {
     h("select", { onchange: (e) => { state.halfLife = Number(e.target.value); state.view.setHalfLife(state.halfLife); recount(); } },
       HALF_LIVES.map(([days, text]) => h("option", { value: days, selected: days === state.halfLife }, text))));
   const toggle = (key, text) => h("label", {},
-    h("input", { type: "checkbox", checked: state.view.show[key], onchange: (e) => state.view.setShow(key, e.target.checked) }), text);
+    h("input", { type: "checkbox", checked: state.view.show[key], onchange: (e) => { state.view.setShow(key, e.target.checked); hottestIfOpen(); } }), text);
+  const onlyHot = h("label", { title: "Hide everything except hot code and what it directly uses" },
+    h("input", { type: "checkbox", id: "only-hot", checked: state.view.onlyHot, onchange: (e) => { state.view.setOnlyHot(e.target.checked); hottestIfOpen(); } }), "Only hot");
   // An export holds answers for one half-life only.
-  $("controls").replaceChildren(lens, api.isStatic ? "" : life, toggle("external", "Packages"), toggle("other", "Other files"),
+  $("controls").replaceChildren(lens, api.isStatic ? "" : life, onlyHot, toggle("external", "Packages"), toggle("other", "Other files"),
     h("button", { type: "button", class: "plain", onclick: () => state.view.fit() }, "Fit"));
 
   const swatches = [0, 0.2, 0.4, 0.6, 0.8, 0.95].map((v) => h("i", { style: { background: ramp(v) } }));
@@ -213,9 +215,11 @@ function hottestPanel() {
   const rows = state.view ? state.view.hottest(40) : [];
   const max = rows[0]?.heat ?? 1;
   const past = state.view && state.view.time < state.map.latest;
+  const only = state.view?.kept;
   $("panel").replaceChildren(
     h("h2", {}, past ? `Hottest on ${day(state.view.time)}` : "Hottest now"),
     past || state.overview.half_life_days !== state.halfLife ? "" : h("p", { class: "dim" }, `Half of all recent activity is in ${count(focus.half_of_heat_in)} of ${count(focus.symbols)} symbols. ${count(focus.cold)} have gone cold.`),
+    only?.hot?.size ? h("p", { class: "dim", id: "focus" }, `Showing only the ${count(only.hot.size)} that hold half of the heat here, and ${count(only.used.size)} more that they use directly.`) : "",
     rows.length ? h("ol", { class: "rank" }, rows.map((r) => h("li", {},
       h("a", { href: linkTo(r.node.id), title: r.node.id },
         h("span", { class: "name" }, r.node.name),
@@ -254,8 +258,12 @@ async function detailPanel(id) {
   const blast = d.blast_radius.reduce((a, b) => a + b, 0);
   const links = (title, list) => list.length ? section(`${title} (${count(list.length)})`,
     h("ul", { class: "links" }, more(list, 10, (l) => h("li", {}, node(l.id, l.name), h("span", { class: "dim" }, ` ${l.kind.replace("_", " ")}${l.provenance === "inferred" ? ", by name only" : ""}`))))) : null;
+  const isolate = state.view && h("button", { type: "button", id: "isolate", title: "Show only this, what uses it and what it uses", "aria-pressed": String(state.view.isolated), onclick: () => {
+    state.view.setIsolated(!state.view.isolated);
+    isolate.setAttribute("aria-pressed", String(state.view.isolated));
+  } }, "Focus");
   panel.replaceChildren(...[
-    h("a", { class: "back", href: "#/map" }, "Back"),
+    h("div", { class: "top" }, h("a", { class: "back", href: "#/map" }, "Back"), isolate || ""),
     h("h2", { class: "mono" }, symbol ?? (parts.at(-1) || d.repo)),
     h("p", { class: "dim crumbs" }, `${d.kind} in `, crumbs, d.line && symbol ? `:${d.line}` : ""),
     h("dl", { class: "facts" },
@@ -451,12 +459,15 @@ function search() {
 }
 
 function keys(e) {
-  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input, select, textarea, button")) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input:not([type=checkbox]), select, textarea")) return;
+  if (e.key === " " && e.target.closest("button, input")) return; // It presses them.
   const v = state.view, onMap = !$("map").hidden;
   if (e.key === "/") { $("search").focus(); e.preventDefault(); }
   else if (!onMap || !v) return;
   else if (e.key === "Escape") location.hash = "#/map";
   else if (e.key === "f") v.fit();
+  else if (e.key === "o") $("isolate")?.click();
+  else if (e.key === "h") $("only-hot").click();
   else if (e.key === "+" || e.key === "=") v.zoom(1.3);
   else if (e.key === "-") v.zoom(1 / 1.3);
   else if (e.key === " ") { state.togglePlay?.(); e.preventDefault(); }
