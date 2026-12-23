@@ -12,10 +12,10 @@ use cgraph_core::graph::NodeKind;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 /// Bump when hashes or outlines change meaning. Stores built by another version re-index.
-pub const EXTRACTOR_VERSION: u32 = 3;
+pub const EXTRACTOR_VERSION: u32 = 4;
 
 /// Files above this size are tracked as opaque blobs. Hand-written source does not get
 /// this large, and parsing machine-written megabytes buys no insight.
@@ -155,8 +155,8 @@ pub enum Detail {
     Full,
 }
 
-/// Parse `source`. `None` when it is too large, binary, or not UTF-8.
-pub fn outline(language: Language, source: &[u8], detail: Detail) -> Option<Outline> {
+/// Text and syntax tree. `None` when `source` is too large, binary, or not UTF-8.
+pub(crate) fn parse(language: Language, source: &[u8]) -> Option<(&str, Tree)> {
     if source.len() > MAX_SOURCE_BYTES || source.contains(&0) {
         return None;
     }
@@ -171,6 +171,12 @@ pub fn outline(language: Language, source: &[u8], detail: Detail) -> Option<Outl
             })
             .parse(text, None)
     })?;
+    Some((text, tree))
+}
+
+/// Outline `source`. `None` when it cannot be parsed at all.
+pub fn outline(language: Language, source: &[u8], detail: Detail) -> Option<Outline> {
+    let (text, tree) = parse(language, source)?;
     let mut b = Builder {
         text,
         language,
@@ -663,8 +669,22 @@ fn walk<'t>(root: Node<'t>, mut enter: impl FnMut(Node<'t>, Option<&'t str>, &St
     }
 }
 
-fn is_comment(kind: &str) -> bool {
+pub(crate) fn is_comment(kind: &str) -> bool {
     matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+/// Text in which every character counts, spaces included. Grammars give the escapes in it nodes
+/// of their own but not what is between them, so it is only ever read as a whole.
+fn is_literal_text(kind: &str) -> bool {
+    matches!(
+        kind,
+        "string_content"
+            | "string_literal"
+            | "raw_string_literal"
+            | "interpreted_string_literal"
+            | "char_literal"
+            | "rune_literal"
+    )
 }
 
 /// Hashes a pre-order serialisation in which every node states its kind and child count,
@@ -682,7 +702,8 @@ impl StructuralHasher {
             return false;
         }
         let kind = node.kind();
-        if node.child_count() > 0 {
+        let literal = is_literal_text(kind);
+        if node.child_count() > 0 && !literal {
             // Depth is implied by byte ranges the hash cannot see, so record the extent in
             // meaningful named children instead.
             let mut cursor = node.walk();
@@ -694,7 +715,7 @@ impl StructuralHasher {
             return true;
         }
         let token = slice(scope.text, node);
-        if token.trim().is_empty() {
+        if !literal && token.trim().is_empty() {
             return false;
         }
         // Formatters add and remove trailing commas; Go's grammar exposes optional semicolons.
@@ -708,7 +729,7 @@ impl StructuralHasher {
         self.hasher.update(b"\x03").update(&(token.len() as u32).to_le_bytes());
         self.hasher.update(token.as_bytes());
         self.tokens += 1;
-        true
+        !literal
     }
 
     fn finish(self) -> (u128, u32) {

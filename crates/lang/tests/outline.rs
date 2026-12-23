@@ -317,3 +317,24 @@ fn an_f_string_runs_code_and_a_docstring_does_not() {
     assert_ne!(hash("f'{charge()}'").0, hash("f'{refund()}'").0);
     assert_eq!(hash("f'{charge()}'").1, ["charge()"]);
 }
+
+#[test]
+fn every_character_of_a_string_counts() {
+    let cases = [
+        (Language::Python, "def f():\n    return $\n", "'"),
+        (Language::Python, "def f(x):\n    return f$ + g(x)\n", "'"),
+        (Language::Go, "package p\nfunc f() string { return $ }\n", "\""),
+        (Language::Go, "package p\nfunc f() string { return $ }\n", "`"),
+        (Language::Rust, "fn f() -> &'static str { $ }\n", "\""),
+    ];
+    for (language, source, quote) in cases {
+        let hash = |text: &str| {
+            let source = source.replace('$', &format!("{quote}{text}{quote}"));
+            get(&parse(language, &source), "f").hash
+        };
+        for (a, b) in [(" ", "  "), ("", " "), ("a\\nb", "c\\nb"), ("a\\nb", "a\\nc"), (" a", "a")]
+        {
+            assert_ne!(hash(a), hash(b), "{language:?} {a:?} {b:?}");
+        }
+    }
+}
