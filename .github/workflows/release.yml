@@ -1,0 +1,157 @@
+name: Release
+
+# A tag like v1.2.3 publishes. A pull request that touches the build only rehearses it.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, Cargo.toml, Cargo.lock, scripts/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: version
+        name: The tag, Cargo.toml and CHANGELOG.md agree
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version"; exit 1
+          fi
+          scripts/release-notes.sh "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl, so one Linux binary runs on every distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: cgraph-${{ needs.check.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
+      - run: rustup target add "$TARGET"
+      - run: cargo build --locked --release -p cgraph --features postgres --target "$TARGET"
+      - name: The binary works on a real repository
+        run: |
+          bin="target/$TARGET/release/cgraph"
+          "$bin" --version
+          "$bin" index --verify
+          "$bin" hot -n 5
+      - name: Package
+        run: |
+          mkdir -p "dist/$NAME"
+          cp README.md LICENSE CHANGELOG.md "dist/$NAME/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "../target/$TARGET/release/cgraph.exe" "$NAME/"
+            7z a "$NAME.zip" "$NAME" > /dev/null
+          else
+            cp "../target/$TARGET/release/cgraph" "$NAME/"
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+          rm -r "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "${{ env.NAME }}", path: dist/*, if-no-files-found: error }
+
+  # The installer people will pipe into a shell, against the archives just built.
+  installer:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: dist, merge-multiple: true }
+      - env: { VERSION: "${{ needs.check.outputs.version }}" }
+        run: |
+          (cd dist && sha256sum cgraph-* > SHA256SUMS && cat SHA256SUMS)
+          CGRAPH_BASE_URL="file://$PWD/dist" CGRAPH_VERSION="$VERSION" CGRAPH_BIN="$PWD/bin" sh scripts/install.sh
+          test "$(bin/cgraph --version)" = "cgraph $VERSION"
+          sh scripts/homebrew-cask.sh "$VERSION" dist/SHA256SUMS > dist/cgraph.rb
+          grep -q "version \"$VERSION\"" dist/cgraph.rb
+          echo tampered >> "dist/cgraph-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          ! CGRAPH_BASE_URL="file://$PWD/dist" CGRAPH_VERSION="$VERSION" CGRAPH_BIN="$PWD/bad" sh scripts/install.sh
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [check, build, installer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: dist, merge-multiple: true }
+      - run: cd dist && sha256sum cgraph-* > SHA256SUMS
+      - uses: actions/attest@v4
+        with: { subject-path: dist/cgraph-* }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          scripts/release-notes.sh "$VERSION" > notes.md
+          case "$VERSION" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag $pre --title "cgraph $VERSION" --notes-file notes.md dist/*
+
+  homebrew:
+    if: github.ref_type == 'tag' && !contains(needs.check.outputs.version, '-')
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: dist, merge-multiple: true }
+      - env:
+          VERSION: ${{ needs.check.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping homebrew-tap update"
+            exit 0
+          fi
+          (cd dist && sha256sum cgraph-* > SHA256SUMS)
+          sh scripts/homebrew-cask.sh "$VERSION" dist/SHA256SUMS > cgraph.rb
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Fraser-Isbester/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          cp cgraph.rb tap/Casks/cgraph.rb
+          cd tap
+          if git diff --quiet Casks/cgraph.rb && git ls-files --error-unmatch Casks/cgraph.rb >/dev/null 2>&1; then
+            echo "Casks/cgraph.rb is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/cgraph.rb
+          git commit -m "cgraph $VERSION"
+          git push origin HEAD:main

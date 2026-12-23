@@ -1,0 +1,28 @@
+[package]
+name = "cgraph-engine"
+description = "Reads git into a cgraph store and answers questions about it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3 = "1.8"
+cgraph-core.workspace = true
+cgraph-lang.workspace = true
+cgraph-store.workspace = true
+# No default features: without its https and ssh transports, libgit2 cannot open a network
+# connection.
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
+rayon = "1.12"
+serde.workspace = true
+
+[dev-dependencies]
+proptest = "1.12"
+serde_json.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "cgraph"
+description = "See where a codebase is alive: a structural code graph with activity heat, from git alone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["git", "code-graph", "hotspots", "tree-sitter", "analysis"]
+categories = ["command-line-utilities", "development-tools"]
+
+[features]
+default = ["serve"]
+# HTTP server and embedded UI. Off for headless CI builds.
+serve = ["dep:cgraph-server"]
+postgres = ["cgraph-store/postgres"]
+
+[dependencies]
+anyhow.workspace = true
+cgraph-core.workspace = true
+cgraph-engine.workspace = true
+cgraph-lang.workspace = true
+cgraph-server = { workspace = true, optional = true }
+cgraph-store.workspace = true
+clap = { version = "4.5", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+git2 = { version = "0.22", default-features = false }
+tempfile = "3"
+
+[lints]
+workspace = true
