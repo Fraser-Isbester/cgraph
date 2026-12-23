@@ -94,6 +94,8 @@ jobs:
           (cd dist && sha256sum cgraph-* > SHA256SUMS && cat SHA256SUMS)
           CGRAPH_BASE_URL="file://$PWD/dist" CGRAPH_VERSION="$VERSION" CGRAPH_BIN="$PWD/bin" sh scripts/install.sh
           test "$(bin/cgraph --version)" = "cgraph $VERSION"
+          sh scripts/homebrew-cask.sh "$VERSION" dist/SHA256SUMS > dist/cgraph.rb
+          grep -q "version \"$VERSION\"" dist/cgraph.rb
           echo tampered >> "dist/cgraph-$VERSION-x86_64-unknown-linux-musl.tar.gz"
           ! CGRAPH_BASE_URL="file://$PWD/dist" CGRAPH_VERSION="$VERSION" CGRAPH_BIN="$PWD/bad" sh scripts/install.sh
 
@@ -120,3 +122,36 @@ jobs:
           scripts/release-notes.sh "$VERSION" > notes.md
           case "$VERSION" in *-*) pre=--prerelease ;; *) pre= ;; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag $pre --title "cgraph $VERSION" --notes-file notes.md dist/*
+
+  homebrew:
+    if: github.ref_type == 'tag' && !contains(needs.check.outputs.version, '-')
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: dist, merge-multiple: true }
+      - env:
+          VERSION: ${{ needs.check.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping homebrew-tap update"
+            exit 0
+          fi
+          (cd dist && sha256sum cgraph-* > SHA256SUMS)
+          sh scripts/homebrew-cask.sh "$VERSION" dist/SHA256SUMS > cgraph.rb
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Fraser-Isbester/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          cp cgraph.rb tap/Casks/cgraph.rb
+          cd tap
+          if git diff --quiet Casks/cgraph.rb && git ls-files --error-unmatch Casks/cgraph.rb >/dev/null 2>&1; then
+            echo "Casks/cgraph.rb is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/cgraph.rb
+          git commit -m "cgraph $VERSION"
+          git push origin HEAD:main

@@ -29,21 +29,10 @@ jobs:
           npm run demo -- ../target/release/cgraph
           npm run build
           npm run links
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
-        with: { path: site/dist }
-
-  # Needs Settings > Pages > Source: GitHub Actions. Never runs from a branch.
-  deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - uses: actions/deploy-pages@v5
-        id: deploy
+          npx wrangler deploy --dry-run
+      - if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        name: Deploy to Cloudflare Workers
+        working-directory: site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler deploy

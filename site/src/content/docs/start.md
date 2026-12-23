@@ -8,12 +8,20 @@ even the `git` command.
 
 ## Install
 
+With [Homebrew](https://brew.sh) on macOS or Linux:
+
+```sh
+brew install --cask fraser-isbester/tap/cgraph
+```
+
+Or with the install script (downloads a release for Linux or macOS, verifies its checksum and puts
+it in `~/.local/bin`):
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Fraser-Isbester/cgraph/main/scripts/install.sh | sh
 ```
 
-The script downloads a release for Linux or macOS, checks it against the release's checksums and
-puts it in `~/.local/bin`. Windows archives are on the
+Windows archives are on the
 [releases page](https://github.com/Fraser-Isbester/cgraph/releases). Each archive also carries a
 build attestation, which `gh attestation verify <archive> --repo Fraser-Isbester/cgraph` checks.
 

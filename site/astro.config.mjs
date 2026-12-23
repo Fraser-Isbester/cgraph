@@ -4,8 +4,8 @@ import { defineConfig } from "astro/config";
 const repo = "https://github.com/Fraser-Isbester/cgraph";
 
 export default defineConfig({
-  site: "https://fraser-isbester.github.io",
-  base: "/cgraph",
+  site: "https://fraser.isbester.com",
+  base: "/labs/cgraph",
   trailingSlash: "always",
   integrations: [
     starlight({

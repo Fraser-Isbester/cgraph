@@ -11,7 +11,7 @@ them as one graph you can watch, replay and question.
 published releases.</sub>
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Fraser-Isbester/cgraph/main/scripts/install.sh | sh
+brew install --cask fraser-isbester/tap/cgraph
 cd your-repository
 cgraph hot       # what is being worked on
 cgraph serve     # the same, as a live map
@@ -26,7 +26,7 @@ cgraph serve     # the same, as a live map
 
 Python, Go and Rust are read down to functions and types. Other files count as whole files.
 
-[Documentation](https://fraser-isbester.github.io/cgraph/) ·
+[Documentation](https://fraser.isbester.com/labs/cgraph/) ·
 [Design and proofs](site/src/content/docs/design.md) · [Contributing](CONTRIBUTING.md) ·
 [Changelog](CHANGELOG.md)
 

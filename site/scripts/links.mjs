@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-const dist = "dist", base = "/cgraph";
+const dist = "dist", base = "/labs/cgraph";
 const pages = readdirSync(dist, { recursive: true }).map(String).filter((f) => f.endsWith(".html") && !f.startsWith("demo"));
 const broken = [];
 for (const page of pages) {

@@ -9,7 +9,7 @@ has a heat of 1.5.
 
 ## What adds heat
 
-Each commit that [structurally changes](/cgraph/content/) a symbol adds one event to it. Merge
+Each commit that [structurally changes](/labs/cgraph/content/) a symbol adds one event to it. Merge
 commits add nothing, because the commits they bring in already did.
 
 A commit that touches many symbols spreads itself thin. Up to 8 symbols count in full; past that,
