@@ -187,9 +187,11 @@ pub fn link(
 
     let mut linker = Linker::default();
     linker.place(&files, &projects);
+    linker.name_dependencies(&projects);
     linker.packages(&projects);
     linker.index_modules(&files, &projects);
     linker.adopt_go_methods(&files);
+    linker.name_go_imports();
     linker.resolve_all(&files);
     let mut graph = linker.graph;
     for p in providers {
@@ -209,6 +211,8 @@ struct Module {
     repo: String,
     /// Go: the package a file's scope falls back to.
     package: Option<ModIx>,
+    /// Go: what the package clause calls it.
+    clause: Option<String>,
     /// Rust: the crate.
     krate: usize,
     /// Rust: module path within the crate. Python: dotted name of the enclosing package.
@@ -240,6 +244,11 @@ struct Linker {
     go_shared: HashMap<String, Option<ModIx>>,
     rust: HashMap<(usize, String), ModIx>,
     crates: HashMap<String, Vec<(String, usize)>>,
+    /// Per Cargo manifest, `(repo, directory)`: what its code calls each dependency, and
+    /// the name that dependency has everywhere else.
+    dependencies: HashMap<(String, String), HashMap<String, String>>,
+    /// The manifest directory of each crate.
+    crate_home: Vec<(String, String)>,
     /// `(type node, member)`.
     members: HashMap<(NodeIx, String), NodeIx>,
     /// Rust types whose impls live in another file: `(crate, type, member)`.
@@ -366,6 +375,32 @@ impl Linker {
         ix
     }
 
+    /// What every crate calls its dependencies, workspace inheritance included.
+    fn name_dependencies(&mut self, projects: &[&ProjectFile]) {
+        let normal = |n: &str| Ecosystem::Crates.normalize(n);
+        let manifests = || projects.iter().filter(|p| base_name(&p.path) == "Cargo.toml").copied();
+        let mut renamed: HashMap<(&str, &str), &str> = HashMap::new();
+        for p in manifests() {
+            for package in &p.manifest.packages {
+                if let Some(alias) = &package.alias {
+                    renamed.entry((&p.repo, alias)).or_insert(&package.name);
+                }
+            }
+        }
+        for p in manifests() {
+            let names = p.manifest.packages.iter().map(|package| {
+                let known_as = package.alias.as_ref().unwrap_or(&package.name);
+                let real = match renamed.get(&(p.repo.as_str(), package.name.as_str())) {
+                    Some(real) if package.inherited => real,
+                    _ => package.name.as_str(),
+                };
+                (normal(known_as), normal(real))
+            });
+            let home = (p.repo.clone(), parent_dir(&p.path).to_string());
+            self.dependencies.insert(home, names.collect());
+        }
+    }
+
     /// External nodes and the dependency edges that manifests and lockfiles state.
     fn packages(&mut self, projects: &[&ProjectFile]) {
         // A package some indexed repository provides is code here, not an external.
@@ -382,6 +417,16 @@ impl Linker {
             let dir = if p.path.ends_with("vendor/modules.txt") { parent_dir(dir) } else { dir };
             let from = self.directory(&p.repo, dir);
             for package in &p.manifest.packages {
+                let mut package = package.clone();
+                if package.inherited
+                    && let Some(real) = self
+                        .dependencies
+                        .get(&(p.repo.clone(), dir.to_string()))
+                        .and_then(|names| names.get(&eco.normalize(&package.name)))
+                    && *real != eco.normalize(&package.name)
+                {
+                    package.name.clone_from(real);
+                }
                 if provided.contains(&(eco, eco.normalize(&package.name))) {
                     continue;
                 }
@@ -423,6 +468,7 @@ impl Linker {
                 Ecosystem::Crates => {
                     let ix = crate_dirs.len();
                     crate_dirs.insert((&p.repo, dir), ix);
+                    self.crate_home.push((p.repo.clone(), dir.to_string()));
                     self.crates.entry(name.to_string()).or_default().push((p.repo.clone(), ix));
                 }
                 Ecosystem::Pypi => {}
@@ -475,6 +521,43 @@ impl Linker {
         }
     }
 
+    /// An import without an alias binds the name in the package clause, which need not be
+    /// the last part of the path.
+    fn name_go_imports(&mut self) {
+        for m in 0..self.modules.len() {
+            if self.modules[m].language != Some(Language::Go) {
+                continue;
+            }
+            let renamed: Vec<(String, String)> = self.modules[m]
+                .imports
+                .iter()
+                .filter(|(_, i)| i.implied)
+                .filter_map(|(bound, i)| {
+                    let package = self.go_package(&self.modules[m].repo, &i.path)?;
+                    let clause = self.modules[package].clause.as_ref()?;
+                    (clause != bound).then(|| (bound.clone(), clause.clone()))
+                })
+                .collect();
+            // Taken out together first, so that two imports can swap names.
+            let taken: Vec<(String, Option<Import>)> = renamed
+                .into_iter()
+                .map(|(bound, clause)| (clause, self.modules[m].imports.remove(&bound)))
+                .collect();
+            for (clause, import) in taken {
+                if let Some(import) = import {
+                    self.modules[m].imports.entry(clause).or_insert(import);
+                }
+            }
+        }
+    }
+
+    fn go_package(&self, repo: &str, path: &str) -> Option<ModIx> {
+        match self.go.get(&(repo.to_string(), path.to_string())) {
+            Some(&own) => Some(own),
+            None => *self.go_shared.get(path)?,
+        }
+    }
+
     fn module(&mut self, f: &SourceFile, inline: &str, module: Module) -> ModIx {
         let ix = self.modules.len();
         self.module_of.insert((f.repo.clone(), f.path.clone(), inline.to_string()), ix);
@@ -483,7 +566,7 @@ impl Linker {
     }
 
     fn take_imports(&mut self, module: ModIx, o: &Outline, inline: &str) {
-        for i in o.imports.iter().filter(|i| i.module == inline) {
+        for i in o.imports.iter().filter(|i| i.module == inline && i.local.is_none()) {
             match i.binds.as_str() {
                 "" => {}
                 "*" => self.modules[module].globs.push(i.clone()),
@@ -604,6 +687,10 @@ impl Linker {
                 ix
             }
         };
+        // `x_test` lives beside `x` but nobody can import it.
+        if let Some(clause) = o.package.as_ref().filter(|c| !c.ends_with("_test")) {
+            self.modules[ix].clause.get_or_insert_with(|| clause.clone());
+        }
         for (i, s) in o.symbols.iter().enumerate().skip(1) {
             if s.owner.is_none() {
                 self.modules[ix].names.entry(s.name.clone()).or_insert(file + i as u32);
@@ -824,7 +911,26 @@ impl Linker {
             return found.or_else(|| guess(self, member));
         }
         let parts: Vec<&str> = path.split('.').collect();
-        match self.lookup(m, &parts, 0) {
+        // An import inside this very function comes before anything outside it.
+        let mut local = o.imports.iter().filter(|i| i.local == Some(symbol as u32));
+        if let Some(import) = local.clone().rfind(|i| i.binds == parts[0]) {
+            let node = match self.follow(m, import, &parts[1..], 0) {
+                Some(Hit::Node(n)) => Some(n),
+                Some(Hit::Module(t)) => Some(self.modules[t].node),
+                None => self.package_of(language, &import.path, m),
+            };
+            return node.map(|n| (n, false));
+        }
+        let hit = self.lookup(m, &parts, 0).or_else(|| {
+            local.find_map(|glob| {
+                let inside = glob.binds == "*";
+                match inside.then(|| self.follow(m, glob, &[], 0))?? {
+                    Hit::Module(t) if t != m => self.lookup(t, &parts, 1),
+                    _ => None,
+                }
+            })
+        });
+        match hit.or_else(|| self.undeclared_crate(m, &parts)) {
             Some(Hit::Node(n)) => Some((n, false)),
             Some(Hit::Module(t)) => Some((self.modules[t].node, false)),
             None => {
@@ -834,12 +940,35 @@ impl Linker {
                 let from = match scope.imports.get(head) {
                     Some(i) => i.path.clone(),
                     // Rust paths may name a crate without importing it.
-                    None if language == Language::Rust && parts.len() > 1 => head.to_string(),
+                    None if language == Language::Rust && parts.len() > 1 => {
+                        self.dependency(m, head).unwrap_or(head).to_string()
+                    }
                     None => return None,
                 };
                 self.package_of(language, &from, m).map(|n| (n, false))
             }
         }
+    }
+
+    /// `dep::work()` with no `use` in sight. Taken only when the manifest lists `dep`, or it
+    /// is this package's own library: a dotted path could also start with a value.
+    fn undeclared_crate(&self, m: ModIx, parts: &[&str]) -> Option<Hit> {
+        let module = &self.modules[m];
+        if module.language != Some(Language::Rust) || parts.len() < 2 {
+            return None;
+        }
+        let krate = match self.dependency(m, parts[0]) {
+            Some(real) => self.crate_named(real, &module.repo)?,
+            None => self.crate_named(parts[0], &module.repo).filter(|&k| k == module.krate)?,
+        };
+        let root = *self.rust.get(&(krate, String::new()))?;
+        self.lookup(root, &parts[1..], 1)
+    }
+
+    /// The real name of what a module's crate calls `name`, if its manifest lists it.
+    fn dependency(&self, m: ModIx, name: &str) -> Option<&str> {
+        let home = self.crate_home.get(self.modules[m].krate)?;
+        self.dependencies.get(home)?.get(name).map(String::as_str)
     }
 
     fn owner_type(&self, m: ModIx, parent: NodeIx, owner: &str) -> Option<NodeIx> {
@@ -879,7 +1008,14 @@ impl Linker {
         {
             return hit;
         }
-        if let Some(&n) = module.names.get(head) {
+        // An inline `mod x { .. }` is both a symbol and a namespace to go on into.
+        let inline = |n: NodeIx| {
+            let within = !rest.is_empty() && self.graph.node(n).kind == NodeKind::Module;
+            within.then(|| self.child(m, head)).flatten()
+        };
+        if let Some(&n) = module.names.get(head)
+            && inline(n).is_none()
+        {
             return Some(Hit::Node(self.descend(n, rest)));
         }
         if let Some(child) = self.child(m, head) {
@@ -980,10 +1116,7 @@ impl Linker {
         let module = &self.modules[m];
         match module.language? {
             Language::Go => {
-                let package = match self.go.get(&(module.repo.clone(), import.path.clone())) {
-                    Some(&own) => own,
-                    None => (*self.go_shared.get(&import.path)?)?,
-                };
+                let package = self.go_package(&module.repo, &import.path)?;
                 self.lookup(package, rest, hops + 1)
             }
             Language::Python => {
@@ -1025,7 +1158,8 @@ impl Linker {
                 {
                     return Some(Hit::Node(self.descend(n, &parts[1..])));
                 }
-                let krate = self.crate_named(parts[0], &module.repo)?;
+                let real = self.dependency(m, parts[0]).unwrap_or(parts[0]);
+                let krate = self.crate_named(real, &module.repo)?;
                 let root = *self.rust.get(&(krate, String::new()))?;
                 self.lookup(root, &parts[1..], hops + 1)
             }
@@ -1079,7 +1213,8 @@ impl Linker {
                     return None;
                 }
                 // Without a `use`, only a name some manifest lists is known to be a crate.
-                let id = node_id("ext/crates", head, "");
+                let real = self.dependency(m, head).unwrap_or(head);
+                let id = node_id("ext/crates", real, "");
                 self.graph.find(&id)
             }
         }

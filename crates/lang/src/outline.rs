@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 /// Bump when hashes or outlines change meaning. Stores built by another version re-index.
-pub const EXTRACTOR_VERSION: u32 = 1;
+pub const EXTRACTOR_VERSION: u32 = 2;
 
 /// Files above this size are tracked as opaque blobs. Hand-written source does not get
 /// this large, and parsing machine-written megabytes buys no insight.
@@ -86,6 +86,13 @@ pub struct Import {
     /// Inline module (Rust `mod x { .. }`) the import sits in.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub module: String,
+    /// The symbol whose body the import sits in, when it is visible only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<u32>,
+    /// The bound name was derived from a Go path, not written in the source. The package
+    /// clause has the last word.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implied: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +193,7 @@ pub fn outline(language: Language, source: &[u8], detail: Detail) -> Option<Outl
         module: String::new(),
     });
     b.container(root, 0, 0);
+    b.settle();
 
     let mut imports = Vec::new();
     let mut symbols: Vec<Symbol> =
@@ -434,6 +442,53 @@ impl<'t> Builder<'t> {
         })
     }
 
+    /// Methods can be written above their type. Move them under it now that every type is
+    /// known, keeping symbols after the one that contains them.
+    fn settle(&mut self) {
+        let mut moved = false;
+        for i in 1..self.decls.len() {
+            let d = &self.decls[i];
+            let Some(owner) = &d.owner else { continue };
+            if self.decls[d.parent as usize].name == *owner {
+                continue;
+            }
+            let module = if self.language == Language::Rust { d.module.as_str() } else { "" };
+            if let Some(ty) = self.type_named(module, owner) {
+                moved |= ty as usize > i;
+                self.decls[i].parent = ty;
+            }
+        }
+        if !moved {
+            return;
+        }
+        let mut order: Vec<usize> = Vec::with_capacity(self.decls.len());
+        let mut waiting: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut placed = vec![false; self.decls.len()];
+        for i in 0..self.decls.len() {
+            let parent = self.decls[i].parent as usize;
+            if i != 0 && !placed[parent] {
+                waiting.entry(parent).or_default().push(i);
+                continue;
+            }
+            let mut ready = vec![i];
+            while let Some(x) = ready.pop() {
+                placed[x] = true;
+                order.push(x);
+                ready.extend(waiting.remove(&x).into_iter().flatten().rev());
+            }
+        }
+        let mut new_index = vec![0; order.len()];
+        order.iter().enumerate().for_each(|(new, &old)| new_index[old] = new as u32);
+        let mut old: Vec<Option<Decl<'t>>> = self.decls.drain(..).map(Some).collect();
+        self.decls = order
+            .into_iter()
+            .map(|i| {
+                let d = old[i].take().expect("each symbol is placed once");
+                Decl { parent: new_index[d.parent as usize], ..d }
+            })
+            .collect();
+    }
+
     fn type_named(&self, module: &str, ty: &str) -> Option<u32> {
         let qual = join(module, ty);
         self.decls
@@ -539,6 +594,7 @@ impl<'t> Builder<'t> {
         let d = &self.decls[ix];
         let mut hasher = StructuralHasher::default();
         let mut mentions = Mentions::new(self.language, self.text, d);
+        let outer_imports = imports.len();
         for &root in d.attributes.iter().chain([&d.node]) {
             walk(root, |node, field, stack| {
                 let nested = node.id() != root.id() && self.claimed.contains(&node.id());
@@ -550,6 +606,9 @@ impl<'t> Builder<'t> {
                 }
                 true
             });
+        }
+        if !matches!(d.kind, NodeKind::File | NodeKind::Module) {
+            imports[outer_imports..].iter_mut().for_each(|i| i.local = Some(ix as u32));
         }
         let (hash, tokens) = hasher.finish();
         Symbol {
@@ -995,7 +1054,13 @@ fn collect_import(
     imports: &mut Vec<Import>,
 ) {
     let mut push = |path: String, binds: &str| {
-        imports.push(Import { path, binds: binds.to_string(), module: module.to_string() });
+        imports.push(Import {
+            path,
+            binds: binds.to_string(),
+            module: module.to_string(),
+            local: None,
+            implied: false,
+        });
     };
     let compact = |n: Node| slice(text, n).split_whitespace().collect::<String>();
     match (language, node.kind()) {
@@ -1012,6 +1077,7 @@ fn collect_import(
                 None => {
                     let last = go_import_name(&path).to_string();
                     push(path, &last);
+                    imports.last_mut().expect("just pushed").implied = true;
                 }
             }
         }

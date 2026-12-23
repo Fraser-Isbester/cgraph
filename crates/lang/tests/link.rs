@@ -263,3 +263,101 @@ fn input_order_does_not_matter() {
     assert_eq!(x.nodes, y.nodes);
     assert_eq!(x.edges, y.edges);
 }
+
+#[test]
+fn rust_crates_without_a_use_and_under_another_name() {
+    let g = graph(&[
+        ("r:Cargo.toml", "[workspace.dependencies]\nshort = { package = \"long-name\" }\n"),
+        ("r:dep/Cargo.toml", "[package]\nname = \"dep\"\n"),
+        ("r:dep/src/lib.rs", "pub fn work() {}\npub mod deep { pub fn dig() {} }\n"),
+        (
+            "r:app/Cargo.toml",
+            "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\nother = { package = \"dep\" }\nshort.workspace = true\njson = { package = \"serde_json\" }\n",
+        ),
+        (
+            "r:app/src/main.rs",
+            "use other::deep::dig;\nfn main() { dep::work(); dig(); other::work(); }\nfn ext() { json::to_string(1); short::x(); app::own(); }\n",
+        ),
+        ("r:app/src/lib.rs", "pub fn own() {}\n"),
+        ("r:loose/Cargo.toml", "[package]\nname = \"loose\"\n"),
+        ("r:loose/src/lib.rs", "fn no() { dep::work(); }\n"),
+    ]);
+    has(
+        &g,
+        &[
+            "r:app/src/main.rs::main -calls> r:dep/src/lib.rs::work",
+            "r:app/src/main.rs::main -calls> r:dep/src/lib.rs::deep.dig",
+            "r:app/src/main.rs -imports> r:dep/src/lib.rs",
+            "r:app/src/main.rs::ext -calls> ext/crates:serde_json",
+            "r:app/src/main.rs::ext -calls> ext/crates:long_name",
+            "r:app/src/main.rs::ext -calls> r:app/src/lib.rs::own",
+        ],
+    );
+    let all = edges(&g);
+    assert!(!all.iter().any(|e| e.contains("loose/src")), "not in its manifest: {all:?}");
+    assert!(!all.iter().any(|e| e.contains("ext/crates:short") || e.contains("crates:json")));
+}
+
+#[test]
+fn go_packages_are_called_what_they_call_themselves() {
+    let g = graph(&[
+        ("r:go.mod", "module a.b/c\n"),
+        ("r:go-yaml/y.go", "package yaml\nfunc Load() {}\n"),
+        ("r:go-yaml/y_test.go", "package yaml_test\n"),
+        ("r:json/j.go", "package fast\nfunc Load() {}\n"),
+        (
+            "r:main.go",
+            "package main\nimport (\n\t\"a.b/c/go-yaml\"\n\t\"a.b/c/json\"\n)\nfunc main() { yaml.Load(); fast.Load() }\n",
+        ),
+        ("r:x/x.go", "package x\nimport json \"a.b/c/json\"\nfunc X() { json.Load() }\n"),
+    ]);
+    has(
+        &g,
+        &[
+            "r:main.go::main -calls> r:go-yaml/y.go::Load",
+            "r:main.go::main -calls> r:json/j.go::Load",
+            "r:x/x.go::X -calls> r:json/j.go::Load",
+        ],
+    );
+}
+
+#[test]
+fn an_import_inside_a_function_stays_there() {
+    let g = graph(&[
+        ("r:a.py", "def load(): pass\n"),
+        ("r:b.py", "def load(): pass\n"),
+        (
+            "r:use.py",
+            "def one():\n    from a import load\n    load()\n\ndef two():\n    from b import load\n    load()\n\ndef three():\n    load()\n",
+        ),
+        ("r:Cargo.toml", "[package]\nname = \"k\"\n"),
+        (
+            "r:src/lib.rs",
+            "mod m { pub fn go() {} }\nfn a() { use crate::m::go; go() }\nfn b() { go() }\nfn c() { use m::*; go() }\n",
+        ),
+    ]);
+    has(
+        &g,
+        &[
+            "r:use.py::one -calls> r:a.py::load",
+            "r:use.py::two -calls> r:b.py::load",
+            "r:use.py -imports> r:a.py",
+            "r:src/lib.rs::a -calls> r:src/lib.rs::m.go",
+            "r:src/lib.rs::c -calls> r:src/lib.rs::m.go",
+        ],
+    );
+    let all = edges(&g);
+    assert!(!all.iter().any(|e| e.contains("::three") || e.contains("lib.rs::b ")), "{all:?}");
+}
+
+#[test]
+fn methods_written_above_their_type_belong_to_it() {
+    let g = graph(&[
+        ("r:t.go", "package p\nfunc (t *T) A() { t.B() }\nfunc (t *T) B() {}\ntype T struct{}\n"),
+        ("r:l.rs", "impl S { fn a(&self) { self.b() } fn b(&self) {} }\nstruct S;\n"),
+    ]);
+    has(&g, &["r:t.go::T.A -calls> r:t.go::T.B", "r:l.rs::S.a -calls> r:l.rs::S.b"]);
+    for (method, ty) in [("r:t.go::T.A", "r:t.go::T"), ("r:l.rs::S.b", "r:l.rs::S")] {
+        assert_eq!(g.node(g.find(method).unwrap()).parent, g.find(ty), "{method}");
+    }
+}

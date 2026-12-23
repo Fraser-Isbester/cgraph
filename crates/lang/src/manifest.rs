@@ -3,7 +3,7 @@
 //! These are the only source of external packages: cgraph never contacts a registry.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +45,12 @@ pub struct Package {
     pub vendored: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Cargo: what this project's code calls it, when that is not its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Cargo: `workspace = true`, so the workspace manifest says what `name` really is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +92,15 @@ pub fn parse(path: &str, bytes: &[u8]) -> Option<Manifest> {
 }
 
 fn package(name: &str, version: Option<String>, direct: bool) -> Package {
-    Package { name: name.to_string(), version, direct, vendored: false, depends_on: Vec::new() }
+    Package {
+        name: name.to_string(),
+        version,
+        direct,
+        vendored: false,
+        depends_on: Vec::new(),
+        alias: None,
+        inherited: false,
+    }
 }
 
 fn go_mod(text: &str) -> Manifest {
@@ -146,12 +160,15 @@ fn cargo_toml(text: &str) -> Option<Manifest> {
     let name = |table: &str| {
         doc.get(table).and_then(|t| t.get("name")).and_then(|n| n.as_str()).map(str::to_string)
     };
-    let mut names = BTreeMap::new();
+    // `(name, alias, inherited)`
+    let mut names: BTreeSet<(String, Option<String>, bool)> = BTreeSet::new();
     let mut take = |table: Option<&toml::Value>| {
         for (key, value) in table.and_then(|t| t.as_table()).into_iter().flatten() {
             // `foo = { package = "bar" }` depends on bar.
             let real = value.get("package").and_then(|p| p.as_str()).unwrap_or(key);
-            names.insert(real.to_string(), ());
+            let alias = (real != key).then(|| key.clone());
+            let inherited = value.get("workspace").and_then(|w| w.as_bool()).unwrap_or(false);
+            names.insert((real.to_string(), alias, inherited));
         }
     };
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -165,7 +182,10 @@ fn cargo_toml(text: &str) -> Option<Manifest> {
     Some(Manifest {
         ecosystem: Ecosystem::Crates,
         provides: provides.map(|n| Ecosystem::Crates.normalize(&n)),
-        packages: names.into_keys().map(|n| package(&n, None, true)).collect(),
+        packages: names
+            .into_iter()
+            .map(|(n, alias, inherited)| Package { alias, inherited, ..package(&n, None, true) })
+            .collect(),
     })
 }
 
