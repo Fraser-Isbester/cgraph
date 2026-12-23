@@ -264,9 +264,12 @@ proptest! {
         let merges = m.repos[0].partition.trunk.len()
             - m.repos[0].commits.iter().filter(|c| c.parents.len() < 2)
                 .filter(|c| m.repos[0].partition.trunk.contains(m.repos[0].find(c.oid).unwrap())).count();
-        let whole = m.repos[0].commits.iter().all(|c| !c.boundary);
-        if merges == 0 && whole {
-            prop_assert_eq!(t.buckets.last().unwrap().symbols, alive);
+        let whole = m.repos[0].commits.iter().all(|c| {
+            !c.boundary || !m.repos[0].partition.trunk.contains(m.repos[0].find(c.oid).unwrap())
+        });
+        // Without a change there is no time to show anything at.
+        if let Some(last) = t.buckets.last() && (merges == 0 || !whole) {
+            prop_assert_eq!(last.symbols, alive);
         }
         m.map(20);
     }

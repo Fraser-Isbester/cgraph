@@ -338,3 +338,44 @@ fn every_character_of_a_string_counts() {
         }
     }
 }
+
+#[test]
+fn a_local_hides_a_name_only_where_it_can_be_seen() {
+    // How often the body still calls or uses the outer `h`.
+    let rust = [
+        ("h(); { let h = 1; g(h); } h();", 2),
+        ("let h = h(); g(h);", 1),
+        ("if let Some(h) = h() { g(h) } else { h() }", 2),
+        ("while let Some(h) = h() { g(h) } h();", 2),
+        ("for h in h() { g(h) } h();", 2),
+        ("match h() { Some(h) if h > 0 => g(h), _ => h() }", 2),
+        ("g(|h| h + 1); h();", 1),
+        ("{ let h = 1; g!(h); } g!(h());", 1),
+        ("let h = 1; { let h = 2; g(h); } g(h);", 0),
+    ];
+    let go = [
+        ("h(); { h := 1; g(h) }; h()", 2),
+        ("h := h(); g(h)", 1),
+        ("if h := h(); h { g(h) } else { g(h) }; h()", 2),
+        ("for h := h(); h; { g(h) }; h()", 2),
+        ("for _, h := range h() { g(h) }; h()", 2),
+        ("switch h := h(); h { case 1: g(h) }; h()", 2),
+        ("switch { case true: h := 1; g(h); default: h() }", 1),
+        ("select { case h := <-h(): g(h) }; h()", 2),
+        ("g(func(h int) { g(h) }); h()", 1),
+        ("var h = h(); g(h)", 1),
+        ("var f func(h int); f(h)", 1),
+    ];
+    let count = |language, source: &str| -> u32 {
+        let o = parse(language, source);
+        get(&o, "f").refs.iter().filter(|r| r.path == "h").map(|r| r.count).sum()
+    };
+    for (body, outer) in rust {
+        assert_eq!(count(Language::Rust, &format!("fn f() {{ {body} }}")), outer, "Rust: {body}");
+    }
+    for (body, outer) in go {
+        let source = format!("package p\nfunc f() {{ {body} }}\n");
+        assert_eq!(count(Language::Go, &source), outer, "Go: {body}");
+    }
+    assert_eq!(count(Language::Python, "def f():\n    h()\n    h = 1\n"), 0);
+}

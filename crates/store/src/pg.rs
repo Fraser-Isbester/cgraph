@@ -202,11 +202,16 @@ impl Store for Postgres {
     }
 
     fn repos(&mut self) -> Result<Vec<Repo>> {
-        let rows = self.client.query("SELECT id FROM repo WHERE published", &[])?;
-        let mut repos = rows
-            .iter()
-            .map(|r| read_repo(&mut self.client, r.get(0)))
-            .collect::<Result<Vec<_>>>()?;
+        // One snapshot: a rebuild gives a repository a new id.
+        let mut tx = self
+            .client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()?;
+        let rows = tx.query("SELECT id FROM repo WHERE published", &[])?;
+        let mut repos =
+            rows.iter().map(|r| read_repo(&mut tx, r.get(0))).collect::<Result<Vec<_>>>()?;
         repos.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(repos)
     }

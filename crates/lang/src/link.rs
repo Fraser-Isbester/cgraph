@@ -221,6 +221,8 @@ struct Module {
     root: String,
     names: HashMap<String, NodeIx>,
     imports: HashMap<String, Import>,
+    /// Go: imports without an alias, until `name_go_imports` can tell what they bind.
+    unnamed: Vec<Import>,
     globs: Vec<Import>,
 }
 
@@ -550,28 +552,18 @@ impl Linker {
     /// the last part of the path.
     fn name_go_imports(&mut self) {
         for m in 0..self.modules.len() {
-            if self.modules[m].language != Some(Language::Go) {
-                continue;
-            }
-            let renamed: Vec<(String, String)> = self.modules[m]
-                .imports
-                .iter()
-                .filter(|(_, i)| i.implied)
-                .filter_map(|(bound, i)| {
-                    let package = self.go_package(&self.modules[m].repo, &i.path)?;
-                    let clause = self.modules[package].clause.as_ref()?;
-                    (clause != bound).then(|| (bound.clone(), clause.clone()))
-                })
-                .collect();
-            // Taken out together first, so that two imports can swap names.
-            let taken: Vec<(String, Option<Import>)> = renamed
+            let unnamed = std::mem::take(&mut self.modules[m].unnamed);
+            let (known, guessed): (Vec<_>, Vec<_>) = unnamed
                 .into_iter()
-                .map(|(bound, clause)| (clause, self.modules[m].imports.remove(&bound)))
-                .collect();
-            for (clause, import) in taken {
-                if let Some(import) = import {
-                    self.modules[m].imports.entry(clause).or_insert(import);
-                }
+                .map(|i| {
+                    let package = self.go_package(&self.modules[m].repo, &i.path);
+                    (package.and_then(|p| self.modules[p].clause.clone()), i)
+                })
+                .partition(|(clause, _)| clause.is_some());
+            // A guess never takes a name from a package that is known to have it.
+            for (clause, import) in known.into_iter().chain(guessed) {
+                let name = clause.unwrap_or_else(|| import.binds.clone());
+                self.modules[m].imports.entry(name).or_insert(import);
             }
         }
     }
@@ -595,6 +587,7 @@ impl Linker {
             match i.binds.as_str() {
                 "" => {}
                 "*" => self.modules[module].globs.push(i.clone()),
+                _ if i.implied => self.modules[module].unnamed.push(i.clone()),
                 name => {
                     self.modules[module].imports.insert(name.to_string(), i.clone());
                 }

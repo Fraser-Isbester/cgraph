@@ -387,3 +387,22 @@ fn methods_written_above_their_type_belong_to_it() {
         assert_eq!(g.node(g.find(method).unwrap()).parent, g.find(ty), "{method}");
     }
 }
+
+#[test]
+fn go_imports_with_the_same_last_element_do_not_displace_each_other() {
+    let g = graph(&[
+        ("r:a/go.mod", "module a.example\n"),
+        ("r:a/foo/x.go", "package left\nfunc Run() {}\n"),
+        ("r:b/go.mod", "module b.example\n"),
+        ("r:b/foo/x.go", "package right\nfunc Run() {}\n"),
+        ("r:go.mod", "module m\n"),
+        (
+            "r:main.go",
+            "package main\nimport (\n\"a.example/foo\"\n\"b.example/foo\"\n)\nfunc one() { left.Run() }\nfunc two() { right.Run() }\n",
+        ),
+    ]);
+    has(
+        &g,
+        &["r:main.go::one -calls> r:a/foo/x.go::Run", "r:main.go::two -calls> r:b/foo/x.go::Run"],
+    );
+}

@@ -479,7 +479,7 @@ function grip() {
 function search() {
   const input = $("search"), list = $("found");
   let seq = 0, at = -1;
-  const close = () => { list.hidden = true; at = -1; input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); };
+  const close = () => { seq++; list.hidden = true; at = -1; input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); };
   const mark = () => [...list.children].forEach((li, i) => {
     li.setAttribute("aria-selected", String(i === at));
     if (i === at) { input.setAttribute("aria-activedescendant", li.id); li.scrollIntoView({ block: "nearest" }); }

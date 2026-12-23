@@ -17,7 +17,7 @@ use cgraph_core::{CommitIx, KeyIx};
 use cgraph_lang::link::{self, CodeGraph, ProjectFile, SourceFile, node_id};
 use cgraph_lang::outline::Language;
 use cgraph_store::{Commit, Oid, Repo, Snapshot, Store};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub const DAY: i64 = 86_400;
@@ -73,6 +73,8 @@ pub struct RepoModel {
     pub dag: Dag,
     pub partition: Partition,
     pub reverts: Reverts,
+    /// What each of `reverts.partial` put back.
+    pub restored: Vec<Vec<NodeIx>>,
     pub arrivals: Vec<Arrival>,
     pub branches: Vec<Branch>,
     pub births: Vec<Birth>,
@@ -433,6 +435,18 @@ fn build_repo(
         })
     };
 
+    let restored = reverts
+        .partial
+        .iter()
+        .map(|(c, keys)| {
+            let nodes = keys.iter().filter_map(|&key| {
+                let (now, found) = locate(key, *c);
+                found.or_else(|| remains(now, *c))
+            });
+            nodes.collect::<BTreeSet<NodeIx>>().into_iter().collect()
+        })
+        .collect();
+
     let mut births = Vec::new();
     let mut quiet_commits = 0;
     // Moving code without changing it is not attention to that code.
@@ -519,6 +533,7 @@ fn build_repo(
         dag,
         partition,
         reverts,
+        restored,
         arrivals,
         branches,
         births,

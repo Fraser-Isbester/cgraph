@@ -12,10 +12,11 @@ use cgraph_core::graph::NodeKind;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use tree_sitter::{Node, Parser, Tree};
 
 /// Bump when hashes or outlines change meaning. Stores built by another version re-index.
-pub const EXTRACTOR_VERSION: u32 = 4;
+pub const EXTRACTOR_VERSION: u32 = 5;
 
 /// Files above this size are tracked as opaque blobs. Hand-written source does not get
 /// this large, and parsing machine-written megabytes buys no insight.
@@ -642,10 +643,10 @@ impl<'t> Builder<'t> {
     }
 }
 
-type Stack<'t> = Vec<(&'t str, Option<&'t str>)>;
+type Stack<'t> = Vec<(&'t str, Option<&'t str>, Node<'t>)>;
 
 /// Depth-first walk that uses no call stack, so deeply nested input cannot overflow it.
-/// `enter` returns whether to descend and sees the kinds and fields of all ancestors.
+/// `enter` returns whether to descend and sees the kind and field of every ancestor.
 fn walk<'t>(root: Node<'t>, mut enter: impl FnMut(Node<'t>, Option<&'t str>, &Stack<'t>) -> bool) {
     let mut stack: Stack<'t> = Vec::new();
     let mut cursor = root.walk();
@@ -653,7 +654,7 @@ fn walk<'t>(root: Node<'t>, mut enter: impl FnMut(Node<'t>, Option<&'t str>, &St
         let node = cursor.node();
         let field = if stack.is_empty() { None } else { cursor.field_name() };
         if enter(node, field, &stack) && cursor.goto_first_child() {
-            stack.push((node.kind(), field));
+            stack.push((node.kind(), field, node));
             continue;
         }
         loop {
@@ -781,14 +782,22 @@ fn chain(node: Node, text: &str) -> Option<String> {
     Some(parts.join("."))
 }
 
+struct Mention {
+    path: String,
+    kind: RefKind,
+    /// Written with `::`, which no local can shadow.
+    scoped: bool,
+    at: usize,
+}
+
 /// Collects references and the local bindings that shadow them.
 struct Mentions<'a, 't> {
     language: Language,
     text: &'t str,
     decl: &'a Decl<'t>,
-    /// Keyed also by whether the path is `::`-separated, which no local can shadow.
-    found: BTreeMap<(String, RefKind, bool), u32>,
-    locals: HashSet<&'t str>,
+    found: Vec<Mention>,
+    /// Where each name means something local, as byte ranges.
+    locals: HashMap<&'t str, Vec<Range<usize>>>,
 }
 
 const CHAINS: [&str; 6] = [
@@ -802,15 +811,15 @@ const CHAINS: [&str; 6] = [
 
 impl<'a, 't> Mentions<'a, 't> {
     fn new(language: Language, text: &'t str, decl: &'a Decl<'t>) -> Self {
-        Mentions { language, text, decl, found: BTreeMap::new(), locals: HashSet::new() }
+        Mentions { language, text, decl, found: Vec::new(), locals: HashMap::new() }
     }
 
-    fn push(&mut self, path: String, kind: RefKind) {
-        *self.found.entry((path, kind, false)).or_default() += 1;
+    fn push(&mut self, path: String, kind: RefKind, at: usize) {
+        self.found.push(Mention { path, kind, scoped: false, at });
     }
 
-    fn push_scoped(&mut self, path: String, kind: RefKind) {
-        *self.found.entry((path, kind, true)).or_default() += 1;
+    fn push_scoped(&mut self, path: String, kind: RefKind, at: usize) {
+        self.found.push(Mention { path, kind, scoped: true, at });
     }
 
     fn visit(
@@ -821,7 +830,7 @@ impl<'a, 't> Mentions<'a, 't> {
         imports: &mut Vec<Import>,
     ) {
         let kind = node.kind();
-        let (up, up_field) = stack.last().copied().unwrap_or(("", None));
+        let (up, up_field) = stack.last().map_or(("", None), |&(kind, field, _)| (kind, field));
         if matches!(
             kind,
             "import_statement" | "import_from_statement" | "import_spec" | "use_declaration"
@@ -831,7 +840,7 @@ impl<'a, 't> Mentions<'a, 't> {
         }
         // Everything below an import was handled there; everything below a chain was
         // recorded when the chain was entered.
-        if stack.iter().rev().take(8).any(|(k, _)| {
+        if stack.iter().rev().take(8).any(|(k, ..)| {
             matches!(
                 *k,
                 "import_statement" | "import_from_statement" | "import_spec" | "use_declaration"
@@ -868,15 +877,16 @@ impl<'a, 't> Mentions<'a, 't> {
             {
                 return;
             }
+            let at = node.start_byte();
             match chain(node, self.text) {
-                Some(path) if kind.starts_with("scoped_") => self.push_scoped(path, ref_kind),
-                Some(path) => self.push(path, ref_kind),
+                Some(path) if kind.starts_with("scoped_") => self.push_scoped(path, ref_kind, at),
+                Some(path) => self.push(path, ref_kind, at),
                 None if callee => {
                     let last = ["attribute", "field", "name"]
                         .iter()
                         .find_map(|f| node.child_by_field_name(f));
                     if let Some(last) = last {
-                        self.push(format!(".{}", slice(self.text, last)), RefKind::Call);
+                        self.push(format!(".{}", slice(self.text, last)), RefKind::Call, at);
                     }
                 }
                 None => {}
@@ -896,10 +906,11 @@ impl<'a, 't> Mentions<'a, 't> {
         let name = slice(self.text, node);
         match self.binding(up, up_field, field, stack, name) {
             Role::Binds => {
-                self.locals.insert(name);
+                let scope = self.scope(stack);
+                self.locals.entry(name).or_default().push(scope);
             }
             Role::Label => {}
-            Role::Mention => self.push(name.to_string(), ref_kind),
+            Role::Mention => self.push(name.to_string(), ref_kind, node.start_byte()),
         }
     }
 
@@ -948,7 +959,7 @@ impl<'a, 't> Mentions<'a, 't> {
                     Some("name"),
                 ) => Role::Binds,
                 ("expression_list", _) if up_field == Some("left") => {
-                    let declares = stack.iter().rev().nth(1).is_some_and(|(k, _)| {
+                    let declares = stack.iter().rev().nth(1).is_some_and(|(k, ..)| {
                         matches!(*k, "short_var_declaration" | "range_clause" | "receive_statement")
                     });
                     if declares { Role::Binds } else { Role::Mention }
@@ -966,8 +977,8 @@ impl<'a, 't> Mentions<'a, 't> {
                 let in_pattern = stack
                     .iter()
                     .rev()
-                    .take_while(|(k, _)| !k.ends_with("expression") && *k != "block")
-                    .any(|(k, f)| {
+                    .take_while(|(k, ..)| !k.ends_with("expression") && *k != "block")
+                    .any(|(k, f, _)| {
                         *f == Some("pattern")
                             || matches!(*k, "match_pattern" | "closure_parameters")
                     })
@@ -983,22 +994,102 @@ impl<'a, 't> Mentions<'a, 't> {
         }
     }
 
+    /// Where the name bound under `stack` can be seen. Python's locals belong to the whole
+    /// function; elsewhere a name means what it did before until its declaration ends.
+    fn scope(&self, stack: &Stack) -> Range<usize> {
+        const EVERYWHERE: Range<usize> = 0..usize::MAX;
+        let outward = || stack.iter().rev().map(|&(kind, _, node)| (kind, node));
+        let part = |node: Node, field| node.child_by_field_name(field).unwrap_or(node).byte_range();
+        match self.language {
+            Language::Python => EVERYWHERE,
+            Language::Go => {
+                let declared = outward().find(|(kind, _)| {
+                    matches!(
+                        *kind,
+                        "short_var_declaration"
+                            | "range_clause"
+                            | "receive_statement"
+                            | "var_spec"
+                            | "const_spec"
+                            | "parameter_declaration"
+                            | "variadic_parameter_declaration"
+                    )
+                });
+                let Some((kind, declared)) = declared else { return EVERYWHERE };
+                if kind.ends_with("parameter_declaration") {
+                    return outward()
+                        .find(|(kind, _)| {
+                            matches!(
+                                *kind,
+                                "func_literal" | "function_type" | "method_elem" | "method_spec"
+                            )
+                        })
+                        .map_or(EVERYWHERE, |(_, n)| n.byte_range());
+                }
+                outward()
+                    .skip_while(|(_, n)| n.id() != declared.id())
+                    .find(|(kind, _)| {
+                        matches!(
+                            *kind,
+                            "block"
+                                | "if_statement"
+                                | "for_statement"
+                                | "expression_switch_statement"
+                                | "type_switch_statement"
+                                | "expression_case"
+                                | "default_case"
+                                | "type_case"
+                                | "communication_case"
+                        )
+                    })
+                    .map_or(EVERYWHERE, |(_, n)| declared.end_byte()..n.end_byte())
+            }
+            Language::Rust => {
+                let mut around = outward();
+                while let Some((kind, node)) = around.next() {
+                    match kind {
+                        "let_declaration" => {
+                            let end = around.next().map_or(usize::MAX, |(_, n)| n.end_byte());
+                            return node.end_byte()..end;
+                        }
+                        "let_condition" => {
+                            let end = around.find_map(|(kind, n)| match kind {
+                                // Not in the `else`.
+                                "if_expression" => Some(part(n, "consequence").end),
+                                "while_expression" | "match_arm" => Some(n.end_byte()),
+                                _ => None,
+                            });
+                            return node.end_byte()..end.unwrap_or(usize::MAX);
+                        }
+                        "for_expression" => return part(node, "body"),
+                        "match_arm" | "closure_expression" | "function_type" | "function_item" => {
+                            return node.byte_range();
+                        }
+                        _ => {}
+                    }
+                }
+                EVERYWHERE
+            }
+        }
+    }
+
     /// Macro arguments are flat tokens, so paths have to be reassembled from them.
     fn token_tree(&mut self, node: Node<'t>) {
         let text = self.text;
         let mut cursor = node.walk();
         let mut path: Vec<&str> = Vec::new();
         let (mut linked, mut dotted) = (false, false);
-        let mut flush = |path: &mut Vec<&'t str>, dotted: &mut bool, called: bool| {
+        let mut at = node.start_byte();
+        let mut flush = |path: &mut Vec<&'t str>, dotted: &mut bool, called: bool, at: usize| {
             if let Some(last) = path.last() {
                 let kind = if called { RefKind::Call } else { RefKind::Use };
                 let method_on_value = *dotted && !(path.len() == 2 && path[0] == "self");
                 if path.len() > 1 && !*dotted {
-                    self.push_scoped(path.join("."), kind);
+                    self.push_scoped(path.join("."), kind, at);
                 } else if !method_on_value {
-                    self.push(path.join("."), kind);
+                    self.push(path.join("."), kind, at);
                 } else if called {
-                    self.push(format!(".{last}"), kind);
+                    self.push(format!(".{last}"), kind, at);
                 }
             }
             path.clear();
@@ -1008,7 +1099,8 @@ impl<'a, 't> Mentions<'a, 't> {
             match child.kind() {
                 "identifier" | "self" | "super" | "crate" | "type_identifier" => {
                     if !linked {
-                        flush(&mut path, &mut dotted, false);
+                        flush(&mut path, &mut dotted, false, at);
+                        at = child.start_byte();
                     }
                     path.push(slice(text, child));
                     linked = false;
@@ -1017,25 +1109,42 @@ impl<'a, 't> Mentions<'a, 't> {
                 "." => (linked, dotted) = (true, true),
                 "token_tree" => {
                     let called = slice(text, child).starts_with('(');
-                    flush(&mut path, &mut dotted, called);
+                    flush(&mut path, &mut dotted, called, at);
                     linked = false;
                 }
                 "!" => {}
                 _ => {
-                    flush(&mut path, &mut dotted, false);
+                    flush(&mut path, &mut dotted, false, at);
                     linked = false;
                 }
             }
         }
-        flush(&mut path, &mut dotted, false);
+        flush(&mut path, &mut dotted, false, at);
     }
 
-    fn finish(self) -> Vec<Ref> {
+    fn finish(mut self) -> Vec<Ref> {
+        for ranges in self.locals.values_mut() {
+            ranges.sort_unstable_by_key(|r| r.start);
+            // Joined where they overlap, so that looking one up stays cheap.
+            ranges.dedup_by(|next, last| {
+                let overlaps = next.start <= last.end;
+                if overlaps {
+                    last.end = last.end.max(next.end);
+                }
+                overlaps
+            });
+        }
+        let is_local = |name: &str, at: usize| {
+            self.locals.get(name).is_some_and(|ranges| {
+                let after = ranges.partition_point(|r| r.start <= at);
+                after > 0 && at < ranges[after - 1].end
+            })
+        };
         let mut out: BTreeMap<(String, RefKind), u32> = BTreeMap::new();
-        for ((path, kind, scoped), count) in self.found {
+        for Mention { path, kind, scoped, at } in self.found {
             let mut parts: Vec<&str> = path.split('.').collect();
             if parts[0].is_empty() {
-                *out.entry((path, kind)).or_default() += count;
+                *out.entry((path, kind)).or_default() += 1;
                 continue;
             }
             if Some(parts[0]) == self.decl.receiver.as_deref()
@@ -1051,7 +1160,7 @@ impl<'a, 't> Mentions<'a, 't> {
                     _ if kind == RefKind::Call => format!(".{last}"),
                     _ => continue,
                 }
-            } else if !scoped && self.locals.contains(parts[0]) {
+            } else if !scoped && is_local(parts[0], at) {
                 if parts.len() == 1 || kind != RefKind::Call {
                     continue;
                 }
@@ -1059,7 +1168,7 @@ impl<'a, 't> Mentions<'a, 't> {
             } else {
                 parts.join(".")
             };
-            *out.entry((resolved, kind)).or_default() += count;
+            *out.entry((resolved, kind)).or_default() += 1;
         }
         out.into_iter().map(|((path, kind), count)| Ref { path, kind, count }).collect()
     }

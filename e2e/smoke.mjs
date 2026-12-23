@@ -222,6 +222,12 @@ try {
     await release(path);
     assert.equal(await slow.locator("#page h1").innerText(), "Hot", `${name} took over the page that was opened after it`);
   }
+  await slow.route("**/api/search*", hold);
+  await slow.locator("#search").fill("tax");
+  await until(1);
+  await slow.keyboard.press("Escape");
+  await release(/api\/search/);
+  assert.ok(await slow.locator("#found").isHidden(), "a search that was left opened itself again");
   await slow.close();
 
   const small = await open(base, { width: 390, height: 780 });

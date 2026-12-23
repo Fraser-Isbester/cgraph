@@ -183,6 +183,33 @@ fn a_reader_sees_whole_publications_only() {
     assert_eq!(mid.violations(), Vec::<String>::new());
 }
 
+/// A rebuild replaces the repository row, which must never show as an error or a gap.
+fn listing_during_rebuilds(writer: &mut impl Store, reader: &mut impl Store) {
+    writer.append("r", &[commit(1, &[], vec![])]).unwrap();
+    writer.publish(&publication("r", 1, vec![], vec![])).unwrap();
+    std::thread::scope(|threads| {
+        let rebuilds = threads.spawn(move || {
+            for _ in 0..200 {
+                writer.append("r:rebuild", &[commit(1, &[], vec![])]).unwrap();
+                let mut p = publication("r", 1, vec![], vec![]);
+                p.staged_as = Some("r:rebuild".into());
+                writer.publish(&p).unwrap();
+            }
+        });
+        while !rebuilds.is_finished() {
+            assert_eq!(reader.repos().unwrap().iter().filter(|r| r.name == "r").count(), 1);
+        }
+    });
+}
+
+#[test]
+fn a_listing_is_whole_while_a_repository_is_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let mut writer = Sqlite::open(&path).unwrap();
+    listing_during_rebuilds(&mut writer, &mut Sqlite::open_read_only(&path).unwrap());
+}
+
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres() {
@@ -213,5 +240,7 @@ fn postgres() {
     }
     let digest = |s: &mut dyn Store| s.load("r").unwrap().unwrap().digest();
     assert_eq!(digest(&mut store), digest(&mut lite));
+    store.remove("r").unwrap();
+    listing_during_rebuilds(&mut store, &mut reader);
     store.remove("r").unwrap();
 }

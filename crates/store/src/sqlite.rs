@@ -171,12 +171,13 @@ impl Store for Sqlite {
     }
 
     fn repos(&mut self) -> Result<Vec<Repo>> {
-        let names: Vec<String> = self
-            .conn
-            .prepare("SELECT name FROM repo WHERE published ORDER BY name")?
+        // One snapshot: a rebuild gives a repository a new id.
+        let tx = self.conn.transaction()?;
+        let ids: Vec<i64> = tx
+            .prepare("SELECT id FROM repo WHERE published ORDER BY name")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        names.iter().map(|n| self.repo(n)).collect()
+        ids.into_iter().map(|id| read_repo(&tx, id)).collect()
     }
 
     fn commit_ids(&mut self, repo: &str) -> Result<HashMap<Oid, bool>> {
@@ -344,13 +345,6 @@ impl Store for Sqlite {
         }
         tx.commit()?;
         Ok(())
-    }
-}
-
-impl Sqlite {
-    fn repo(&self, name: &str) -> Result<Repo> {
-        let id = self.repo_id(name)?.with_context(|| format!("no repository {name:?}"))?;
-        read_repo(&self.conn, id)
     }
 }
 

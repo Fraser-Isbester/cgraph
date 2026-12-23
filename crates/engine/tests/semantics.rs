@@ -511,6 +511,31 @@ fn new_methods_are_inside_their_new_class() {
 }
 
 #[test]
+fn a_partial_restoration_names_only_what_came_back() {
+    let s = Scratch::new();
+    let app = |alpha, beta| with(&base(), "app.py", &(body("alpha", alpha) + &body("beta", beta)));
+    let a = s.commit(&[], &app(1, 1), "init");
+    let b = s.commit(&[a], &app(2, 1), "change alpha");
+    let c = s.commit(&[b], &app(1, 9), "put alpha back, change beta");
+    s.branch("trunk", c);
+    let rows = s.model().reverts(10);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].kind, &rows[0].symbols), ("partial", &vec!["repo:app.py::alpha".into()]));
+}
+
+#[test]
+fn a_shallow_clone_counts_the_symbols_it_began_with() {
+    let s = Scratch::new();
+    let a = s.commit(&[], &base(), "a");
+    let b = s.commit(&[a], &with(&base(), "app.py", &body("alpha", 1)), "delete beta");
+    s.branch("trunk", b);
+    let whole = s.model().timeline().buckets.last().unwrap().symbols;
+    std::fs::write(s.repo.path().join("shallow"), format!("{a}\n")).unwrap();
+    assert_eq!(s.model().timeline().buckets.last().unwrap().symbols, whole);
+    assert!(whole > 0);
+}
+
+#[test]
 fn renames_going_back_and_forth_do_not_break_the_revert_rate() {
     let s = Scratch::new();
     let named = |path: &str| files(&[(path, &body("alpha", 1))]);
