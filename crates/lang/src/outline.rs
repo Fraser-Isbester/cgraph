@@ -1,0 +1,1124 @@
+//! From source text to an [`Outline`]: declared symbols, their structural hashes, and the
+//! names they mention.
+//!
+//! A structural hash covers the shape and tokens of a symbol but not its comments, its
+//! formatting, its own name, or the bodies of symbols nested inside it. Consequences:
+//!
+//! * reformatting and re-commenting a file changes no hash;
+//! * a renamed or moved symbol keeps its hash, which is how moves are recognised;
+//! * editing a method changes the method, not the class around it.
+
+use cgraph_core::graph::NodeKind;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tree_sitter::{Node, Parser};
+
+/// Bump when hashes or outlines change meaning. Stores built by another version re-index.
+pub const EXTRACTOR_VERSION: u32 = 1;
+
+/// Files above this size are tracked as opaque blobs. Hand-written source does not get
+/// this large, and parsing machine-written megabytes buys no insight.
+pub const MAX_SOURCE_BYTES: usize = 1 << 20;
+
+const MAX_NESTING: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Python,
+    Go,
+    Rust,
+}
+
+impl Language {
+    pub fn of_path(path: &str) -> Option<Language> {
+        match path.rsplit_once('.')?.1 {
+            "py" | "pyi" => Some(Language::Python),
+            "go" => Some(Language::Go),
+            "rs" => Some(Language::Rust),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::Python => "python",
+            Language::Go => "go",
+            Language::Rust => "rust",
+        }
+    }
+
+    fn grammar(self) -> tree_sitter::Language {
+        match self {
+            Language::Python => tree_sitter_python::LANGUAGE.into(),
+            Language::Go => tree_sitter_go::LANGUAGE.into(),
+            Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefKind {
+    Use,
+    Call,
+    Implements,
+}
+
+/// A mention of another symbol. Three shapes of `path`:
+/// `a.b.c` starts from a name in scope, `self.x` from the enclosing type, and `.x` is a
+/// method called on a value whose type is not known syntactically.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ref {
+    pub path: String,
+    pub kind: RefKind,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Import {
+    /// Go: the quoted path. Python: dotted, with leading dots when relative. Rust: segments
+    /// joined by dots, possibly starting with `crate`, `self` or `super`.
+    pub path: String,
+    /// Name it binds; `*` for a glob, empty when it binds nothing usable.
+    pub binds: String,
+    /// Inline module (Rust `mod x { .. }`) the import sits in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Symbol {
+    /// Unique within the file. Empty for the file itself.
+    pub qual: String,
+    pub name: String,
+    /// Type a method belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(with = "kind_name")]
+    pub kind: NodeKind,
+    /// Index of the enclosing symbol. The file (index 0) is its own parent.
+    pub parent: u32,
+    /// 1-based, inclusive.
+    pub start: u32,
+    pub end: u32,
+    pub hash: u128,
+    pub tokens: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<Ref>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outline {
+    pub language: Language,
+    /// Go package clause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Carries a machine-generated marker near the top.
+    #[serde(default)]
+    pub generated: bool,
+    /// The parser had to recover from a syntax error.
+    #[serde(default)]
+    pub recovered: bool,
+    /// `symbols[0]` is the file.
+    pub symbols: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<Import>,
+}
+
+mod kind_name {
+    use cgraph_core::graph::NodeKind;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(kind: &NodeKind, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(kind.name())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NodeKind, D::Error> {
+        let name = String::deserialize(d)?;
+        NodeKind::parse(&name).ok_or_else(|| D::Error::custom(format!("unknown kind {name}")))
+    }
+}
+
+/// How much to extract. History only needs identities; the present needs references too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Identities,
+    Full,
+}
+
+/// Parse `source`. `None` when it is too large, binary, or not UTF-8.
+pub fn outline(language: Language, source: &[u8], detail: Detail) -> Option<Outline> {
+    if source.len() > MAX_SOURCE_BYTES || source.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(source).ok()?;
+    let tree = PARSERS.with_borrow_mut(|parsers| {
+        parsers
+            .entry(language)
+            .or_insert_with(|| {
+                let mut p = Parser::new();
+                p.set_language(&language.grammar()).expect("grammar ABI matches tree-sitter");
+                p
+            })
+            .parse(text, None)
+    })?;
+    let mut b = Builder {
+        text,
+        language,
+        decls: Vec::new(),
+        claimed: HashSet::new(),
+        quals: HashMap::new(),
+        trait_impls: Vec::new(),
+    };
+    let root = tree.root_node();
+    b.decls.push(Decl {
+        qual: String::new(),
+        name: String::new(),
+        owner: None,
+        kind: NodeKind::File,
+        parent: 0,
+        node: root,
+        name_node: None,
+        attributes: Vec::new(),
+        receiver: None,
+        module: String::new(),
+    });
+    b.container(root, 0, 0);
+
+    let mut imports = Vec::new();
+    let mut symbols: Vec<Symbol> =
+        (0..b.decls.len()).map(|i| b.finish(i, detail, &mut imports)).collect();
+    if detail == Detail::Full {
+        for (ty, module, path) in std::mem::take(&mut b.trait_impls) {
+            let at = symbols
+                .iter()
+                .position(|s| s.name == ty && s.owner.is_none() && s.qual == join(&module, &ty))
+                .unwrap_or(0);
+            let refs = &mut symbols[at].refs;
+            match refs.iter_mut().find(|r| r.path == path && r.kind == RefKind::Implements) {
+                Some(r) => r.count += 1,
+                None => refs.push(Ref { path, kind: RefKind::Implements, count: 1 }),
+            }
+        }
+    }
+    Some(Outline {
+        language,
+        package: go_package(root, text),
+        generated: looks_generated(text),
+        recovered: root.has_error(),
+        symbols,
+        imports,
+    })
+}
+
+thread_local! {
+    static PARSERS: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
+}
+
+fn looks_generated(text: &str) -> bool {
+    text.lines().take(20).any(|l| {
+        let l = l.trim_start();
+        (l.starts_with("//") || l.starts_with('#') || l.starts_with("/*"))
+            && (l.contains("@generated")
+                || (l.to_ascii_lowercase().contains("generated") && l.contains("DO NOT EDIT")))
+    })
+}
+
+fn go_package(root: Node, text: &str) -> Option<String> {
+    let clause = named(root).into_iter().find(|n| n.kind() == "package_clause")?;
+    Some(slice(text, clause.named_child(0)?).to_string())
+}
+
+fn slice<'a>(text: &'a str, node: Node) -> &'a str {
+    &text[node.byte_range()]
+}
+
+fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") }
+}
+
+fn named(node: Node) -> Vec<Node> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+struct Decl<'t> {
+    qual: String,
+    name: String,
+    owner: Option<String>,
+    kind: NodeKind,
+    parent: u32,
+    node: Node<'t>,
+    name_node: Option<usize>,
+    /// Rust attributes written above the item.
+    attributes: Vec<Node<'t>>,
+    /// Go receiver variable.
+    receiver: Option<String>,
+    module: String,
+}
+
+struct Builder<'t> {
+    text: &'t str,
+    language: Language,
+    decls: Vec<Decl<'t>>,
+    /// Nodes that belong to a nested symbol and so not to the symbol around them.
+    claimed: HashSet<usize>,
+    quals: HashMap<String, u32>,
+    /// `(type, module, trait)` for each Rust `impl Trait for Type`.
+    trait_impls: Vec<(String, String, String)>,
+}
+
+/// What a container's child contributes.
+enum Found<'t> {
+    Symbol {
+        kind: NodeKind,
+        name: Node<'t>,
+        body: Option<Node<'t>>,
+    },
+    /// Not a symbol, but may hold some.
+    Transparent,
+    Nothing,
+}
+
+impl<'t> Builder<'t> {
+    fn add(&mut self, mut decl: Decl<'t>) -> u32 {
+        // Overloads, cfg'd twins and Go's repeatable init() share a name. Number them in
+        // source order.
+        let seen = self.quals.entry(decl.qual.clone()).or_insert(0);
+        *seen += 1;
+        if *seen > 1 {
+            decl.qual = format!("{}#{}", decl.qual, seen);
+        }
+        self.claimed.insert(decl.node.id());
+        self.claimed.extend(decl.attributes.iter().map(|a| a.id()));
+        self.decls.push(decl);
+        self.decls.len() as u32 - 1
+    }
+
+    fn classify(&self, node: Node<'t>) -> Found<'t> {
+        let body = node.child_by_field_name("body");
+        let symbol = |kind, body| match node.child_by_field_name("name") {
+            Some(name) if slice(self.text, name) != "_" => Found::Symbol { kind, name, body },
+            _ => Found::Nothing,
+        };
+        match (self.language, node.kind()) {
+            (_, "ERROR") => Found::Transparent,
+
+            (Language::Python, "function_definition") => symbol(NodeKind::Function, None),
+            (Language::Python, "class_definition") => symbol(NodeKind::Type, body),
+            (
+                Language::Python,
+                "if_statement" | "elif_clause" | "else_clause" | "try_statement" | "except_clause"
+                | "finally_clause" | "with_statement" | "block",
+            ) => Found::Transparent,
+
+            (Language::Go, "function_declaration") => symbol(NodeKind::Function, None),
+            (Language::Go, "method_declaration") => symbol(NodeKind::Method, None),
+            (Language::Go, "type_spec") => {
+                let interface =
+                    node.child_by_field_name("type").is_some_and(|t| t.kind() == "interface_type");
+                symbol(if interface { NodeKind::Interface } else { NodeKind::Type }, None)
+            }
+            (Language::Go, "type_alias") => symbol(NodeKind::Alias, None),
+            (Language::Go, "const_spec" | "var_spec") => symbol(NodeKind::Constant, None),
+            (
+                Language::Go,
+                "type_declaration" | "const_declaration" | "var_declaration" | "var_spec_list",
+            ) => Found::Transparent,
+
+            (Language::Rust, "function_item" | "function_signature_item") => {
+                symbol(NodeKind::Function, None)
+            }
+            (Language::Rust, "struct_item" | "enum_item" | "union_item") => {
+                symbol(NodeKind::Type, None)
+            }
+            (Language::Rust, "trait_item") => symbol(NodeKind::Interface, body),
+            (Language::Rust, "type_item") => symbol(NodeKind::Alias, None),
+            (Language::Rust, "const_item" | "static_item") => symbol(NodeKind::Constant, None),
+            (Language::Rust, "macro_definition") => symbol(NodeKind::Macro, None),
+            // `mod x;` is an edge to another file, not a symbol of this one.
+            (Language::Rust, "mod_item") if body.is_some() => symbol(NodeKind::Module, body),
+            _ => Found::Nothing,
+        }
+    }
+
+    fn container(&mut self, node: Node<'t>, parent: u32, depth: usize) {
+        if depth > MAX_NESTING {
+            return;
+        }
+        let mut attributes: Vec<Node<'t>> = Vec::new();
+        for child in named(node) {
+            if child.kind() == "attribute_item" {
+                attributes.push(child);
+                continue;
+            }
+            if is_comment(child.kind()) {
+                continue;
+            }
+            let attributes = std::mem::take(&mut attributes);
+            if self.language == Language::Rust && child.kind() == "impl_item" {
+                self.rust_impl(child, parent);
+                continue;
+            }
+            // Decorators belong to what they decorate.
+            let inner = if child.kind() == "decorated_definition" {
+                child.child_by_field_name("definition").unwrap_or(child)
+            } else {
+                child
+            };
+            match self.classify(inner) {
+                Found::Symbol { kind, name, body } => {
+                    let ix = self.declare(kind, name, child, inner, attributes, parent);
+                    if let Some(body) = body {
+                        self.container(body, ix, depth + 1);
+                    }
+                }
+                Found::Transparent => self.container(child, parent, depth + 1),
+                Found::Nothing => {}
+            }
+        }
+    }
+
+    fn declare(
+        &mut self,
+        kind: NodeKind,
+        name_node: Node<'t>,
+        node: Node<'t>,
+        inner: Node<'t>,
+        attributes: Vec<Node<'t>>,
+        parent: u32,
+    ) -> u32 {
+        let name = slice(self.text, name_node).to_string();
+        let up = &self.decls[parent as usize];
+        let (up_qual, up_name) = (up.qual.clone(), up.name.clone());
+        let in_type = matches!(up.kind, NodeKind::Type | NodeKind::Interface);
+        let mut module = up.module.clone();
+        let (mut parent, mut kind, mut receiver) = (parent, kind, None);
+        let mut owner = (in_type && kind == NodeKind::Function).then_some(up_name);
+        let mut qual = join(&up_qual, &name);
+
+        if self.language == Language::Go && kind == NodeKind::Method {
+            let param =
+                inner.child_by_field_name("receiver").and_then(|r| named(r).into_iter().next());
+            receiver = param
+                .and_then(|p| p.child_by_field_name("name"))
+                .map(|n| slice(self.text, n).to_string());
+            if let Some(ty) =
+                param.and_then(|p| p.child_by_field_name("type")).and_then(|t| self.base_type(t))
+            {
+                qual = format!("{ty}.{name}");
+                parent = self.type_named("", &ty).unwrap_or(parent);
+                owner = Some(ty);
+            }
+        }
+        if owner.is_some() {
+            kind = NodeKind::Method;
+        }
+        if kind == NodeKind::Module {
+            module = qual.clone();
+        }
+        let name_node = Some(name_node.id());
+        self.add(Decl {
+            qual,
+            name,
+            owner,
+            kind,
+            parent,
+            node,
+            name_node,
+            attributes,
+            receiver,
+            module,
+        })
+    }
+
+    fn type_named(&self, module: &str, ty: &str) -> Option<u32> {
+        let qual = join(module, ty);
+        self.decls
+            .iter()
+            .position(|d| {
+                d.qual == qual
+                    && matches!(d.kind, NodeKind::Type | NodeKind::Interface | NodeKind::Alias)
+            })
+            .map(|i| i as u32)
+    }
+
+    /// `impl` blocks are not symbols: their methods hang off the type.
+    fn rust_impl(&mut self, node: Node<'t>, parent: u32) {
+        let module = self.decls[parent as usize].module.clone();
+        let Some(ty) = node.child_by_field_name("type").and_then(|t| self.base_type(t)) else {
+            return;
+        };
+        let parent = self.type_named(&module, &ty).unwrap_or(parent);
+        let of_trait = node.child_by_field_name("trait");
+        if let Some(path) = of_trait.and_then(|t| chain(t, self.text)) {
+            self.trait_impls.push((ty.clone(), module.clone(), path));
+        }
+        // The trait is part of the name, whitespace aside, so that `From<A>` and `From<B>`
+        // keep separate identities no matter which comes first.
+        let prefix = match of_trait {
+            Some(t) => {
+                let t: String = slice(self.text, t).split_whitespace().collect();
+                format!("<{ty} as {t}>")
+            }
+            None => ty.clone(),
+        };
+        let Some(body) = node.child_by_field_name("body") else { return };
+        let mut attributes: Vec<Node<'t>> = Vec::new();
+        for child in named(body) {
+            if child.kind() == "attribute_item" {
+                attributes.push(child);
+                continue;
+            }
+            if is_comment(child.kind()) {
+                continue;
+            }
+            let attributes = std::mem::take(&mut attributes);
+            let kind = match child.kind() {
+                "function_item" => NodeKind::Method,
+                "const_item" => NodeKind::Constant,
+                _ => continue,
+            };
+            let Some(name_node) = child.child_by_field_name("name") else { continue };
+            let name = slice(self.text, name_node).to_string();
+            self.add(Decl {
+                qual: join(&module, &format!("{prefix}.{name}")),
+                name,
+                owner: Some(ty.clone()),
+                kind,
+                parent,
+                node: child,
+                name_node: Some(name_node.id()),
+                attributes,
+                receiver: None,
+                module: module.clone(),
+            });
+        }
+    }
+
+    /// `&'a mut Vec<T>` -> `Vec`.
+    fn base_type(&self, node: Node<'t>) -> Option<String> {
+        let mut at = node;
+        for _ in 0..MAX_NESTING {
+            match at.kind() {
+                "type_identifier" | "primitive_type" => {
+                    return Some(slice(self.text, at).to_string());
+                }
+                "scoped_type_identifier" => at = at.child_by_field_name("name")?,
+                _ => at = at.child_by_field_name("type").or_else(|| at.named_child(0))?,
+            }
+        }
+        None
+    }
+
+    /// Whether a node says anything about its symbol that a reader would call a change.
+    fn is_meaningful(&self, node: Node) -> bool {
+        let kind = node.kind();
+        if is_comment(kind) || node.is_extra() && kind != "ERROR" {
+            return false;
+        }
+        match kind {
+            // A bare string statement does nothing: it is a docstring.
+            "expression_statement" => {
+                node.named_child_count() != 1
+                    || node.named_child(0).is_none_or(|c| c.kind() != "string")
+            }
+            // Go wrappers around declarations that are all symbols in their own right.
+            "type_declaration" | "const_declaration" | "var_declaration" | "var_spec_list" => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .any(|c| !self.claimed.contains(&c.id()) && self.is_meaningful(c))
+            }
+            _ => true,
+        }
+    }
+
+    fn finish(&self, ix: usize, detail: Detail, imports: &mut Vec<Import>) -> Symbol {
+        let d = &self.decls[ix];
+        let mut hasher = StructuralHasher::default();
+        let mut mentions = Mentions::new(self.language, self.text, d);
+        for &root in d.attributes.iter().chain([&d.node]) {
+            walk(root, |node, field, stack| {
+                let nested = node.id() != root.id() && self.claimed.contains(&node.id());
+                if nested || !hasher.enter(node, self, d.name_node) {
+                    return false;
+                }
+                if detail == Detail::Full {
+                    mentions.visit(node, field, stack, imports);
+                }
+                true
+            });
+        }
+        let (hash, tokens) = hasher.finish();
+        Symbol {
+            qual: d.qual.clone(),
+            name: d.name.clone(),
+            owner: d.owner.clone(),
+            kind: d.kind,
+            parent: d.parent,
+            start: d.node.start_position().row as u32 + 1,
+            // A trailing newline puts the end at column 0 of the next line.
+            end: {
+                let end = d.node.end_position();
+                (end.row as u32 + u32::from(end.column > 0))
+                    .max(d.node.start_position().row as u32 + 1)
+            },
+            hash,
+            tokens,
+            refs: mentions.finish(),
+        }
+    }
+}
+
+type Stack<'t> = Vec<(&'t str, Option<&'t str>)>;
+
+/// Depth-first walk that uses no call stack, so deeply nested input cannot overflow it.
+/// `enter` returns whether to descend and sees the kinds and fields of all ancestors.
+fn walk<'t>(root: Node<'t>, mut enter: impl FnMut(Node<'t>, Option<&'t str>, &Stack<'t>) -> bool) {
+    let mut stack: Stack<'t> = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        let field = if stack.is_empty() { None } else { cursor.field_name() };
+        if enter(node, field, &stack) && cursor.goto_first_child() {
+            stack.push((node.kind(), field));
+            continue;
+        }
+        loop {
+            if stack.is_empty() {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            stack.pop();
+        }
+    }
+}
+
+fn is_comment(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+/// Hashes a pre-order serialisation in which every node states its kind and child count,
+/// so distinct trees cannot serialise alike.
+#[derive(Default)]
+struct StructuralHasher {
+    hasher: blake3::Hasher,
+    tokens: u32,
+}
+
+impl StructuralHasher {
+    /// Returns false for nodes that carry no meaning.
+    fn enter(&mut self, node: Node, scope: &Builder, name_node: Option<usize>) -> bool {
+        if !scope.is_meaningful(node) {
+            return false;
+        }
+        let kind = node.kind();
+        if node.child_count() > 0 {
+            // Depth is implied by byte ranges the hash cannot see, so record the extent in
+            // meaningful named children instead.
+            let mut cursor = node.walk();
+            let meaningful = node
+                .named_children(&mut cursor)
+                .filter(|c| !scope.claimed.contains(&c.id()) && scope.is_meaningful(*c))
+                .count() as u32;
+            self.hasher.update(b"\x01").update(kind.as_bytes()).update(&meaningful.to_le_bytes());
+            return true;
+        }
+        let token = slice(scope.text, node);
+        if token.trim().is_empty() {
+            return false;
+        }
+        // Formatters add and remove trailing commas; Go's grammar exposes optional semicolons.
+        if token == ";" && !node.is_named()
+            || token == ","
+                && node.next_sibling().is_none_or(|n| matches!(n.kind(), ")" | "]" | "}" | ">"))
+        {
+            return false;
+        }
+        let token = if Some(node.id()) == name_node { "\x02self" } else { token };
+        self.hasher.update(b"\x03").update(&(token.len() as u32).to_le_bytes());
+        self.hasher.update(token.as_bytes());
+        self.tokens += 1;
+        true
+    }
+
+    fn finish(self) -> (u128, u32) {
+        let mut out = [0; 16];
+        self.hasher.finalize_xof().fill(&mut out);
+        (u128::from_le_bytes(out), self.tokens)
+    }
+}
+
+/// `a::b::c`, `a.b.c` as a dotted path, or `None` when the base is not a plain name.
+fn chain(node: Node, text: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut at = node;
+    loop {
+        let (base, last) = match at.kind() {
+            "identifier" | "type_identifier" | "package_identifier" | "self" | "super"
+            | "crate" => {
+                parts.push(slice(text, at));
+                break;
+            }
+            "attribute" => (at.child_by_field_name("object"), "attribute"),
+            "selector_expression" => (at.child_by_field_name("operand"), "field"),
+            "field_expression" => (at.child_by_field_name("value"), "field"),
+            "qualified_type" => (at.child_by_field_name("package"), "name"),
+            "scoped_identifier" | "scoped_type_identifier" => {
+                match at.child_by_field_name("path") {
+                    Some(p) => (Some(p), "name"),
+                    // `::name`
+                    None => {
+                        parts.push(slice(text, at.child_by_field_name("name")?));
+                        break;
+                    }
+                }
+            }
+            "generic_type" => {
+                at = at.child_by_field_name("type").or_else(|| at.named_child(0))?;
+                continue;
+            }
+            "generic_function" => {
+                at = at.child_by_field_name("function")?;
+                continue;
+            }
+            _ => return None,
+        };
+        parts.push(slice(text, at.child_by_field_name(last)?));
+        at = base?;
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+/// Collects references and the local bindings that shadow them.
+struct Mentions<'a, 't> {
+    language: Language,
+    text: &'t str,
+    decl: &'a Decl<'t>,
+    /// Keyed also by whether the path is `::`-separated, which no local can shadow.
+    found: BTreeMap<(String, RefKind, bool), u32>,
+    locals: HashSet<&'t str>,
+}
+
+const CHAINS: [&str; 6] = [
+    "attribute",
+    "selector_expression",
+    "field_expression",
+    "qualified_type",
+    "scoped_identifier",
+    "scoped_type_identifier",
+];
+
+impl<'a, 't> Mentions<'a, 't> {
+    fn new(language: Language, text: &'t str, decl: &'a Decl<'t>) -> Self {
+        Mentions { language, text, decl, found: BTreeMap::new(), locals: HashSet::new() }
+    }
+
+    fn push(&mut self, path: String, kind: RefKind) {
+        *self.found.entry((path, kind, false)).or_default() += 1;
+    }
+
+    fn push_scoped(&mut self, path: String, kind: RefKind) {
+        *self.found.entry((path, kind, true)).or_default() += 1;
+    }
+
+    fn visit(
+        &mut self,
+        node: Node<'t>,
+        field: Option<&'t str>,
+        stack: &Stack<'t>,
+        imports: &mut Vec<Import>,
+    ) {
+        let kind = node.kind();
+        let (up, up_field) = stack.last().copied().unwrap_or(("", None));
+        if matches!(
+            kind,
+            "import_statement" | "import_from_statement" | "import_spec" | "use_declaration"
+        ) {
+            collect_import(self.language, node, self.text, &self.decl.module, imports);
+            return;
+        }
+        // Everything below an import was handled there; everything below a chain was
+        // recorded when the chain was entered.
+        if stack.iter().rev().take(8).any(|(k, _)| {
+            matches!(
+                *k,
+                "import_statement" | "import_from_statement" | "import_spec" | "use_declaration"
+            )
+        }) {
+            return;
+        }
+        if kind == "token_tree" {
+            self.token_tree(node);
+            return;
+        }
+        let callee = matches!(
+            (up, field),
+            ("call" | "call_expression", Some("function"))
+                | ("generic_function", Some("function"))
+                | ("macro_invocation", Some("macro"))
+        );
+        let ref_kind = if callee {
+            RefKind::Call
+        } else if self.decl.kind == NodeKind::Type
+            && (up == "argument_list" && up_field == Some("superclasses"))
+            || up == "trait_bounds" && up_field == Some("bounds") && stack.len() == 2
+        {
+            RefKind::Implements
+        } else {
+            RefKind::Use
+        };
+
+        if CHAINS.contains(&kind) {
+            // Inside a longer plain chain: already part of it.
+            if CHAINS.contains(&up)
+                && field.is_some_and(|f| matches!(f, "object" | "operand" | "value" | "path"))
+                && self.outer_chain_is_plain(node)
+            {
+                return;
+            }
+            match chain(node, self.text) {
+                Some(path) if kind.starts_with("scoped_") => self.push_scoped(path, ref_kind),
+                Some(path) => self.push(path, ref_kind),
+                None if callee => {
+                    let last = ["attribute", "field", "name"]
+                        .iter()
+                        .find_map(|f| node.child_by_field_name(f));
+                    if let Some(last) = last {
+                        self.push(format!(".{}", slice(self.text, last)), RefKind::Call);
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
+        if !matches!(kind, "identifier" | "type_identifier" | "shorthand_field_identifier")
+            || Some(node.id()) == self.decl.name_node
+        {
+            return;
+        }
+        // A chain's own identifiers. When the base is complex, the base is visited in its
+        // own right and the member name was recorded above.
+        if CHAINS.contains(&up) || up == "token_tree" {
+            return;
+        }
+        let name = slice(self.text, node);
+        match self.binding(up, up_field, field, stack, name) {
+            Role::Binds => {
+                self.locals.insert(name);
+            }
+            Role::Label => {}
+            Role::Mention => self.push(name.to_string(), ref_kind),
+        }
+    }
+
+    /// Plain chains are recorded from their outermost node, so inner ones must be skipped.
+    /// If this node is plain then so is the one around it: a chain is plain when its base is.
+    fn outer_chain_is_plain(&self, node: Node) -> bool {
+        chain(node, self.text).is_some()
+    }
+
+    fn binding(
+        &self,
+        up: &str,
+        up_field: Option<&str>,
+        field: Option<&str>,
+        stack: &Stack,
+        name: &str,
+    ) -> Role {
+        match self.language {
+            Language::Python => match (up, field) {
+                ("keyword_argument", Some("name")) => Role::Label,
+                (
+                    "parameters"
+                    | "lambda_parameters"
+                    | "typed_parameter"
+                    | "list_splat_pattern"
+                    | "dictionary_splat_pattern"
+                    | "pattern_list"
+                    | "tuple_pattern"
+                    | "as_pattern_target",
+                    _,
+                )
+                | (
+                    "default_parameter" | "typed_default_parameter" | "named_expression",
+                    Some("name"),
+                )
+                | ("assignment" | "for_statement" | "for_in_clause", Some("left")) => Role::Binds,
+                _ => Role::Mention,
+            },
+            Language::Go => match (up, field) {
+                (
+                    "parameter_declaration"
+                    | "variadic_parameter_declaration"
+                    | "var_spec"
+                    | "const_spec"
+                    | "type_parameter_declaration",
+                    Some("name"),
+                ) => Role::Binds,
+                ("expression_list", _) if up_field == Some("left") => {
+                    let declares = stack.iter().rev().nth(1).is_some_and(|(k, _)| {
+                        matches!(*k, "short_var_declaration" | "range_clause" | "receive_statement")
+                    });
+                    if declares { Role::Binds } else { Role::Mention }
+                }
+                ("keyed_element" | "literal_element", Some("key")) => Role::Label,
+                _ => Role::Mention,
+            },
+            Language::Rust => {
+                if field == Some("type") {
+                    return Role::Mention;
+                }
+                if matches!(up, "type_parameter" | "const_parameter") && field == Some("name") {
+                    return Role::Binds;
+                }
+                let in_pattern = stack
+                    .iter()
+                    .rev()
+                    .take_while(|(k, _)| !k.ends_with("expression") && *k != "block")
+                    .any(|(k, f)| {
+                        *f == Some("pattern")
+                            || matches!(*k, "match_pattern" | "closure_parameters")
+                    })
+                    || field == Some("pattern")
+                    || up == "closure_parameters";
+                // `None`, `MAX`: a capitalised name in a pattern is a constant or variant.
+                if in_pattern && !name.starts_with(char::is_uppercase) {
+                    Role::Binds
+                } else {
+                    Role::Mention
+                }
+            }
+        }
+    }
+
+    /// Macro arguments are flat tokens, so paths have to be reassembled from them.
+    fn token_tree(&mut self, node: Node<'t>) {
+        let text = self.text;
+        let mut cursor = node.walk();
+        let mut path: Vec<&str> = Vec::new();
+        let (mut linked, mut dotted) = (false, false);
+        let mut flush = |path: &mut Vec<&'t str>, dotted: &mut bool, called: bool| {
+            if let Some(last) = path.last() {
+                let kind = if called { RefKind::Call } else { RefKind::Use };
+                let method_on_value = *dotted && !(path.len() == 2 && path[0] == "self");
+                if path.len() > 1 && !*dotted {
+                    self.push_scoped(path.join("."), kind);
+                } else if !method_on_value {
+                    self.push(path.join("."), kind);
+                } else if called {
+                    self.push(format!(".{last}"), kind);
+                }
+            }
+            path.clear();
+            *dotted = false;
+        };
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "identifier" | "self" | "super" | "crate" | "type_identifier" => {
+                    if !linked {
+                        flush(&mut path, &mut dotted, false);
+                    }
+                    path.push(slice(text, child));
+                    linked = false;
+                }
+                "::" => linked = true,
+                "." => (linked, dotted) = (true, true),
+                "token_tree" => {
+                    let called = slice(text, child).starts_with('(');
+                    flush(&mut path, &mut dotted, called);
+                    linked = false;
+                }
+                "!" => {}
+                _ => {
+                    flush(&mut path, &mut dotted, false);
+                    linked = false;
+                }
+            }
+        }
+        flush(&mut path, &mut dotted, false);
+    }
+
+    fn finish(self) -> Vec<Ref> {
+        let mut out: BTreeMap<(String, RefKind), u32> = BTreeMap::new();
+        for ((path, kind, scoped), count) in self.found {
+            let mut parts: Vec<&str> = path.split('.').collect();
+            if parts[0].is_empty() {
+                *out.entry((path, kind)).or_default() += count;
+                continue;
+            }
+            if Some(parts[0]) == self.decl.receiver.as_deref()
+                || matches!(parts[0], "Self" | "cls") && self.decl.owner.is_some()
+            {
+                parts[0] = "self";
+            }
+            let last = parts[parts.len() - 1];
+            let resolved = if parts[0] == "self" && self.decl.owner.is_some() {
+                match parts.len() {
+                    1 => continue,
+                    2 => parts.join("."),
+                    _ if kind == RefKind::Call => format!(".{last}"),
+                    _ => continue,
+                }
+            } else if !scoped && self.locals.contains(parts[0]) {
+                if parts.len() == 1 || kind != RefKind::Call {
+                    continue;
+                }
+                format!(".{last}")
+            } else {
+                parts.join(".")
+            };
+            *out.entry((resolved, kind)).or_default() += count;
+        }
+        out.into_iter().map(|((path, kind), count)| Ref { path, kind, count }).collect()
+    }
+}
+
+enum Role {
+    Binds,
+    /// A name that refers to nothing in scope, such as a keyword argument.
+    Label,
+    Mention,
+}
+
+fn collect_import(
+    language: Language,
+    node: Node,
+    text: &str,
+    module: &str,
+    imports: &mut Vec<Import>,
+) {
+    let mut push = |path: String, binds: &str| {
+        imports.push(Import { path, binds: binds.to_string(), module: module.to_string() });
+    };
+    let compact = |n: Node| slice(text, n).split_whitespace().collect::<String>();
+    match (language, node.kind()) {
+        (Language::Go, _) => {
+            let Some(path) = node.child_by_field_name("path") else { return };
+            let path = slice(text, path).trim_matches(['"', '`']).to_string();
+            let name = node.child_by_field_name("name").map(|n| slice(text, n));
+            match name {
+                Some(".") => push(path, "*"),
+                Some("_") => push(path, ""),
+                Some(alias) => push(path, alias),
+                // The package may be named differently from its directory; the linker
+                // corrects this once it can see the package clause.
+                None => {
+                    let last = go_import_name(&path).to_string();
+                    push(path, &last);
+                }
+            }
+        }
+        (Language::Python, "import_statement") => {
+            for n in named(node) {
+                if n.kind() == "aliased_import" {
+                    if let (Some(path), Some(alias)) =
+                        (n.child_by_field_name("name"), n.child_by_field_name("alias"))
+                    {
+                        push(compact(path), slice(text, alias));
+                    }
+                } else {
+                    let path = compact(n);
+                    // `import a.b` binds `a` but loads `a.b`.
+                    if let Some((head, _)) = path.split_once('.') {
+                        push(head.to_string(), head);
+                        push(path, "");
+                    } else {
+                        push(path.clone(), &path);
+                    }
+                }
+            }
+        }
+        (Language::Python, _) => {
+            let Some(from) = node.child_by_field_name("module_name") else { return };
+            let from = compact(from);
+            let member = |name: &str| {
+                if from.ends_with('.') { format!("{from}{name}") } else { format!("{from}.{name}") }
+            };
+            for n in named(node).into_iter().skip(1) {
+                match n.kind() {
+                    "wildcard_import" => push(from.clone(), "*"),
+                    "aliased_import" => {
+                        if let (Some(name), Some(alias)) =
+                            (n.child_by_field_name("name"), n.child_by_field_name("alias"))
+                        {
+                            push(member(slice(text, name)), slice(text, alias));
+                        }
+                    }
+                    "dotted_name" => {
+                        let name = slice(text, n);
+                        push(member(name), name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (Language::Rust, _) => {
+            if let Some(argument) = node.child_by_field_name("argument") {
+                rust_use(argument, "", text, 0, &mut push);
+            }
+        }
+    }
+}
+
+/// Last path element, skipping a major-version suffix: `x/y/v2` is package `y`.
+pub(crate) fn go_import_name(path: &str) -> &str {
+    let mut parts = path.rsplit('/');
+    let last = parts.next().unwrap_or(path);
+    let versioned = last.strip_prefix('v').is_some_and(|d| d.parse::<u32>().is_ok());
+    if versioned { parts.next().unwrap_or(last) } else { last }
+}
+
+fn rust_use(
+    node: Node,
+    prefix: &str,
+    text: &str,
+    depth: usize,
+    push: &mut impl FnMut(String, &str),
+) {
+    if depth > MAX_NESTING {
+        return;
+    }
+    let path_of = |n: Option<Node>| n.and_then(|n| chain(n, text)).unwrap_or_default();
+    match node.kind() {
+        "use_list" => {
+            for n in named(node) {
+                rust_use(n, prefix, text, depth + 1, push);
+            }
+        }
+        "scoped_use_list" => {
+            let path = path_of(node.child_by_field_name("path"));
+            let prefix = if path.is_empty() { prefix.to_string() } else { join(prefix, &path) };
+            if let Some(list) = node.child_by_field_name("list") {
+                rust_use(list, &prefix, text, depth + 1, push);
+            }
+        }
+        "use_wildcard" => {
+            let path = path_of(node.named_child(0));
+            push(if path.is_empty() { prefix.to_string() } else { join(prefix, &path) }, "*");
+        }
+        "use_as_clause" => {
+            let path = path_of(node.child_by_field_name("path"));
+            let alias = node.child_by_field_name("alias").map_or("", |a| slice(text, a));
+            let whole = if path == "self" { prefix.to_string() } else { join(prefix, &path) };
+            push(whole, if alias == "_" { "" } else { alias });
+        }
+        "self" if !prefix.is_empty() => {
+            let last = prefix.rsplit('.').next().unwrap_or(prefix);
+            push(prefix.to_string(), last);
+        }
+        _ => {
+            if let Some(path) = chain(node, text) {
+                let whole = join(prefix, &path);
+                let last = path.rsplit('.').next().unwrap_or(&path).to_string();
+                push(whole, &last);
+            }
+        }
+    }
+}

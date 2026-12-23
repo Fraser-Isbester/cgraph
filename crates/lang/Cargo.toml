@@ -1,0 +1,21 @@
+[package]
+name = "cgraph-lang"
+description = "Syntax for cgraph: symbol outlines, structural hashes, lockfiles and in-repo name resolution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cgraph-core.workspace = true
+blake3 = "1.8"
+serde.workspace = true
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+
+[lints]
+workspace = true

@@ -1,0 +1,307 @@
+use cgraph_core::graph::NodeKind;
+use cgraph_lang::outline::{Detail, Language, Outline, RefKind, Symbol, outline};
+
+fn parse(language: Language, source: &str) -> Outline {
+    outline(language, source.as_bytes(), Detail::Full).unwrap()
+}
+
+fn quals(o: &Outline) -> Vec<&str> {
+    o.symbols.iter().skip(1).map(|s| s.qual.as_str()).collect()
+}
+
+fn get<'a>(o: &'a Outline, qual: &str) -> &'a Symbol {
+    o.symbols.iter().find(|s| s.qual == qual).unwrap_or_else(|| panic!("{qual} in {:?}", quals(o)))
+}
+
+fn refs(o: &Outline, qual: &str) -> Vec<String> {
+    get(o, qual)
+        .refs
+        .iter()
+        .map(|r| match r.kind {
+            RefKind::Use => r.path.clone(),
+            RefKind::Call => format!("{}()", r.path),
+            RefKind::Implements => format!("impl {}", r.path),
+        })
+        .collect()
+}
+
+fn imports(o: &Outline) -> Vec<(&str, &str)> {
+    o.imports.iter().map(|i| (i.path.as_str(), i.binds.as_str())).collect()
+}
+
+const PY: &str = r#"
+import os.path as p, sys
+import a.b
+from ..x import (y as z, w)
+from . import *
+
+@dec(1)
+class A(B, m.C, metaclass=M):
+    """doc"""
+    x: int = 1
+
+    @property
+    def f(self, a, *b, c: T=3, **k) -> R:
+        for i, j in q:
+            a.b.c(i)(d).e(k=1)
+        v = self.g()
+        helper(v)
+        return [n for n in v]
+
+if TYPE_CHECKING:
+    def later(): pass
+"#;
+
+#[test]
+fn python() {
+    let o = parse(Language::Python, PY);
+    assert_eq!(quals(&o), ["A", "A.f", "later"]);
+    assert_eq!(get(&o, "A.f").kind, NodeKind::Method);
+    assert_eq!(refs(&o, "A"), ["impl B", "M", "dec()", "int", "impl m.C"]);
+    assert_eq!(
+        refs(&o, "A.f"),
+        [".c()", ".e()", "R", "T", "d", "helper()", "property", "q", "self.g()"]
+    );
+    assert_eq!(
+        imports(&o),
+        [
+            ("os.path", "p"),
+            ("sys", "sys"),
+            ("a", "a"),
+            ("a.b", ""),
+            ("..x.y", "z"),
+            ("..x.w", "w"),
+            (".", "*")
+        ]
+    );
+}
+
+const GO: &str = r#"package m
+import ( "fmt"; q "a.b/c"; "d.e/f/v2"; _ "g" )
+type (
+  S struct { a int; Base }
+  I interface { F() }
+)
+type A = B
+const ( X, Y = 1, 2 )
+func init() {}
+func init() {}
+func (s *S[T]) Run(a, b int, c ...q.T) (r error) {
+	x, y := s.a.Foo(1), q.New()
+	for i := range x { fmt.Println(i, y) }
+	s.stop()
+	return help(a)
+}
+"#;
+
+#[test]
+fn go() {
+    let o = parse(Language::Go, GO);
+    assert_eq!(quals(&o), ["S", "I", "A", "X", "init", "init#2", "S.Run"]);
+    assert_eq!(o.package.as_deref(), Some("m"));
+    let run = get(&o, "S.Run");
+    assert_eq!((run.kind, run.parent, run.owner.as_deref()), (NodeKind::Method, 1, Some("S")));
+    assert_eq!(
+        refs(&o, "S.Run"),
+        [
+            ".Foo()",
+            "S",
+            "T",
+            "error",
+            "fmt.Println()",
+            "help()",
+            "int",
+            "q.New()",
+            "q.T",
+            "self.stop()"
+        ]
+    );
+    assert_eq!(imports(&o), [("fmt", "fmt"), ("a.b/c", "q"), ("d.e/f/v2", "f"), ("g", "")]);
+}
+
+const RS: &str = r#"
+use a::{b as c, self, d::*};
+pub use crate::k::L;
+#[derive(Clone)]
+struct S<T>(T);
+impl<T> Tr<T> for S<T> where T: X {
+    const Q: u8 = 1;
+    fn f(&self, (a, b): (u8, m::N)) -> Self {
+        let Some(x) = self.g().h() else { return };
+        match x { P::Q { r, s: t } => r, MAX => 1 };
+        Self::z(|v| v);
+        println!("{}", a::b(x), self.y(1), w.len());
+        foo::<u8>(b);
+    }
+}
+impl From<A> for S<A> { fn from(a: A) -> Self { S(a) } }
+impl From<B> for S<B> { fn from(b: B) -> Self { S(b) } }
+trait U: V { fn s(&self); }
+mod t { use super::*; fn inner() {} }
+macro_rules! mm { () => {} }
+"#;
+
+#[test]
+fn rust() {
+    let o = parse(Language::Rust, RS);
+    assert_eq!(
+        quals(&o),
+        [
+            "S",
+            "<S as Tr<T>>.Q",
+            "<S as Tr<T>>.f",
+            "<S as From<A>>.from",
+            "<S as From<B>>.from",
+            "U",
+            "U.s",
+            "t",
+            "t.inner",
+            "mm"
+        ]
+    );
+    assert_eq!(get(&o, "<S as Tr<T>>.f").parent, 1);
+    let f = refs(&o, "<S as Tr<T>>.f");
+    for want in [
+        "MAX",
+        "P.Q",
+        "Some",
+        "a.b()",
+        "foo()",
+        "m.N",
+        "println()",
+        "self.y()",
+        "self.z()",
+        ".len()",
+    ] {
+        assert!(f.iter().any(|r| r == want), "{want} missing from {f:?}");
+    }
+    assert!(
+        !f.iter().any(|r| r == "x" || r == "t" || r == "v" || r == "b"),
+        "locals leaked: {f:?}"
+    );
+    assert_eq!(refs(&o, "S").iter().filter(|r| r.starts_with("impl")).count(), 2);
+    assert!(refs(&o, "U").contains(&"impl V".to_string()));
+    assert_eq!(
+        imports(&o),
+        [("a.b", "c"), ("a", "a"), ("a.d", "*"), ("crate.k.L", "L"), ("super", "*")]
+    );
+    assert_eq!(o.imports[4].module, "t");
+}
+
+/// (qual, hash) pairs that differ between two versions of a file.
+fn changed(language: Language, a: &str, b: &str) -> Vec<String> {
+    let (a, b) = (parse(language, a), parse(language, b));
+    assert_eq!(quals(&a), quals(&b));
+    a.symbols
+        .iter()
+        .zip(&b.symbols)
+        .filter(|(x, y)| x.hash != y.hash)
+        .map(|(x, _)| x.qual.clone())
+        .collect()
+}
+
+#[test]
+fn formatting_and_comments_are_invisible() {
+    let none: [&str; 0] = [];
+    assert_eq!(
+        changed(
+            Language::Python,
+            "def f(a, b):\n  return g(a, b)\n",
+            "# note\ndef f(\n    a,\n    b,\n):\n    \"\"\"Docs.\"\"\"\n    # why\n    return g(\n        a,\n        b,\n    )\n",
+        ),
+        none
+    );
+    assert_eq!(
+        changed(
+            Language::Rust,
+            "fn f(a: u8, b: u8) { g(a, b) }",
+            "/// Docs\nfn f(\n    a: u8,\n    b: u8,\n) {\n    // why\n    g(a, b)\n}\n",
+        ),
+        none
+    );
+    assert_eq!(
+        changed(
+            Language::Go,
+            "package m\nfunc f(a int) { g(a); h(a) }\n",
+            "package m\n\n// Docs\nfunc f(a int) {\n\tg(a) // why\n\th(a)\n}\n",
+        ),
+        none
+    );
+}
+
+#[test]
+fn structure_is_not() {
+    // Same tokens, different nesting: only indentation moved.
+    assert_eq!(
+        changed(
+            Language::Python,
+            "def f():\n  if a:\n    b()\n    c()\n",
+            "def f():\n  if a:\n    b()\n  c()\n"
+        ),
+        ["f"]
+    );
+    assert_eq!(changed(Language::Rust, "fn f() { 1 }", "fn f() { 2 }"), ["f"]);
+    assert_eq!(changed(Language::Rust, "struct S;", "#[derive(Clone)] struct S;"), ["S"]);
+}
+
+#[test]
+fn edits_land_on_the_innermost_symbol() {
+    assert_eq!(
+        changed(
+            Language::Python,
+            "class A:\n  def f(self): return 1\n",
+            "class A:\n  def f(self): return 2\n"
+        ),
+        ["A.f"]
+    );
+    assert_eq!(
+        changed(
+            Language::Go,
+            "package m\nimport \"a\"\nfunc f(){}",
+            "package m\nimport \"b\"\nfunc f(){}"
+        ),
+        [""]
+    );
+}
+
+#[test]
+fn a_new_sibling_does_not_touch_its_container() {
+    let same = |language, a: &str, b: &str, qual: &str| {
+        assert_eq!(get(&parse(language, a), qual).hash, get(&parse(language, b), qual).hash, "{b}");
+    };
+    same(Language::Python, "class A:\n  x = 1\n", "class A:\n  x = 1\n  def f(self): pass\n", "A");
+    same(Language::Rust, "fn a() {}", "fn a() {}\n#[test]\nfn b() {}", "");
+    same(
+        Language::Go,
+        "package m\nfunc a() {}",
+        "package m\ntype T int\nconst (\n A = 1\n)\nfunc a() {}",
+        "",
+    );
+}
+
+#[test]
+fn hash_survives_a_rename_but_not_an_edit() {
+    let hash = |src: &str| parse(Language::Go, src).symbols[1].hash;
+    assert_eq!(hash("package m\nfunc a() { x() }"), hash("package z\nfunc b() { x() }"));
+    assert_ne!(hash("package m\nfunc a() { x() }"), hash("package m\nfunc a() { y() }"));
+}
+
+#[test]
+fn hostile_input_is_survivable() {
+    assert!(outline(Language::Rust, b"\xff\xfe", Detail::Full).is_none());
+    assert!(outline(Language::Rust, b"fn a() {\0}", Detail::Full).is_none());
+    assert!(outline(Language::Go, &vec![b' '; 2 << 20], Detail::Full).is_none());
+    let deep = format!("x = {}1{}\n", "(".repeat(50_000), ")".repeat(50_000));
+    outline(Language::Python, deep.as_bytes(), Detail::Full);
+    let deep = format!("fn f() {{ m!{}{} }}", "(".repeat(20_000), ")".repeat(20_000));
+    outline(Language::Rust, deep.as_bytes(), Detail::Full);
+    let o = parse(Language::Python, "def ok(): pass\ndef broken(:\n  x = \ndef also_ok(): pass\n");
+    assert!(o.recovered);
+    assert!(quals(&o).contains(&"ok"));
+}
+
+#[test]
+fn generated_files_are_marked() {
+    assert!(parse(Language::Go, "// Code generated by x. DO NOT EDIT.\npackage m\n").generated);
+    assert!(!parse(Language::Go, "package m\n// about generated code\n").generated);
+}
