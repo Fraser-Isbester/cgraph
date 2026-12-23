@@ -458,3 +458,87 @@ fn a_neighbouring_edit_does_not_hide_that_a_branch_landed() {
     let branches = s.model().overview(86_400).branches;
     assert_eq!((branches.active, branches.landed), (1, 0));
 }
+
+#[test]
+fn work_done_again_is_work() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let changed = with(&base(), "app.py", &(body("alpha", 9) + &body("beta", 1)));
+    let t1 = s.commit(&[root], &changed, "change");
+    let t2 = s.commit(&[t1], &base(), "revert");
+    let retry = s.commit(&[t2], &changed, "try again");
+    // The same three steps on one branch that trunk knows nothing of.
+    let other = with(&base(), "other.py", &body("gamma", 9));
+    let b1 = s.commit(&[root], &other, "own change");
+    let b2 = s.commit(&[b1], &base(), "own revert");
+    let b3 = s.commit(&[b2], &other, "own retry");
+    s.branch("trunk", t2);
+    s.branch("retry", retry);
+    s.branch("back-and-forth", b3);
+    let m = s.model();
+    let delta = hot(&m, Lens::Delta);
+    assert!(row(&delta, "repo:app.py::alpha").delta > 0.0, "the retry is not on trunk");
+    let r = &m.repos[0];
+    let class = |c| r.partition.class(r.find(cgraph_engine::git::oid(c)).unwrap());
+    assert_eq!([retry, b1, b2, b3].map(class), [Class::Dev; 4]);
+
+    let landed = s.commit(&[t2], &changed, "try again, picked");
+    s.branch("trunk", landed);
+    let m = s.model();
+    let r = &m.repos[0];
+    let at = |c| r.find(cgraph_engine::git::oid(c)).unwrap();
+    assert_eq!(r.partition.class(at(retry)), Class::Landed { as_commit: at(landed) });
+}
+
+#[test]
+fn new_methods_are_inside_their_new_class() {
+    // Commits are read by id, so which one comes first is chance: try several.
+    for n in 0..8 {
+        let s = Scratch::new();
+        let root = s.commit(&[], &base(), "init");
+        let class = |v: u32| {
+            format!("class Box:\n    size = {n}\n\n    def open(self):\n        return {v}\n")
+        };
+        let a = s.commit(&[root], &with(&base(), "box.py", &class(1)), "add");
+        let b = s.commit(&[a], &with(&base(), "box.py", &class(2)), "edit");
+        s.branch("trunk", root);
+        s.branch("feature", b);
+        let m = s.model();
+        let detail = m.detail(m.find("repo:box.py::Box").unwrap(), 86_400, 10);
+        let inside: Vec<_> = detail.children.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(inside, ["repo:box.py::Box.open"]);
+    }
+}
+
+#[test]
+fn renames_going_back_and_forth_do_not_break_the_revert_rate() {
+    let s = Scratch::new();
+    let named = |path: &str| files(&[(path, &body("alpha", 1))]);
+    let mut at = s.commit(&[], &named("a.py"), "init");
+    for path in ["b.py", "a.py", "b.py", "a.py"] {
+        at = s.commit(&[at], &named(path), "rename");
+    }
+    s.branch("trunk", at);
+    let reverts = s.model().overview(86_400).reverts;
+    assert_eq!((reverts.exact, reverts.reapplied), (2, 1));
+    assert!((reverts.rate - 0.4).abs() < 1e-9, "{}", reverts.rate);
+}
+
+#[test]
+fn a_link_is_as_sure_as_its_best_evidence() {
+    let lib = "class Box:\n    def unpack_all(self):\n        return 1\n";
+    let app = "from lib import Box\n\ndef sure():\n    return Box.unpack_all(1)\n\ndef unsure(x):\n    return x.unpack_all()\n";
+    let s = Scratch::new();
+    s.branch("trunk", s.commit(&[], &files(&[("lib.py", lib), ("app.py", app)]), "init"));
+    let m = s.model();
+    let uses = |id: &str| {
+        let uses = m.detail(m.find(id).unwrap(), 86_400, 1).uses;
+        let link = uses.iter().find(|l| l.name.contains("unpack_all"));
+        link.map(|l| (l.provenance, l.count))
+    };
+    assert_eq!(uses("repo:app.py::sure"), Some(("syntax", 1)));
+    assert_eq!(uses("repo:app.py::unsure"), Some(("inferred", 1)));
+    for _ in 0..16 {
+        assert_eq!(uses("repo:app.py"), Some(("syntax", 2)));
+    }
+}

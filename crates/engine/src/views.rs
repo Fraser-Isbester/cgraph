@@ -504,16 +504,16 @@ impl Model {
 
     fn revert_summary(&self) -> RevertSummary {
         let mut out = RevertSummary::default();
-        let mut changed: HashSet<(u32, u32)> = HashSet::new();
-        changed.extend(self.events.iter().filter(|e| !e.dev).map(|e| (e.repo, e.commit)));
+        let mut changed = 0;
         for r in &self.repos {
             let exact = r.reverts.exact.iter().filter(|u| u.kind == UndoKind::Revert).count();
             out.exact += exact;
             out.reapplied += r.reverts.exact.len() - exact;
             out.partial += r.reverts.partial.len();
+            changed += r.reverts.changed;
         }
-        if !changed.is_empty() {
-            out.rate = round(out.exact as f64 / changed.len() as f64);
+        if changed > 0 {
+            out.rate = round(out.exact as f64 / changed as f64);
         }
         out
     }
@@ -1048,16 +1048,15 @@ impl Details<'_> {
         children.sort_by(|a, b| b.dev.total_cmp(&a.dev).then_with(|| a.line.cmp(&b.line)));
 
         let (mut uses, mut used_by) = (BTreeMap::new(), BTreeMap::new());
-        let link = |side: &mut BTreeMap<_, Link>, other: NodeIx, kind: EdgeKind, ev: Evidence| {
-            let entry = side.entry((other, kind)).or_insert_with(|| Link {
-                id: m.graph.node(other).id(),
-                name: m.label(other),
-                kind: kind.name(),
-                provenance: ev.provenance.name(),
-                count: 0,
-            });
-            entry.count += ev.count;
-        };
+        let link =
+            |side: &mut BTreeMap<_, Evidence>, other: NodeIx, kind: EdgeKind, ev: Evidence| {
+                let all = side
+                    .entry((other, kind))
+                    .or_insert(Evidence { provenance: ev.provenance, count: 0 });
+                // One well-founded link is enough to know that the two are linked.
+                all.provenance = all.provenance.max(ev.provenance);
+                all.count += ev.count;
+            };
         for &x in &inside {
             for (direction, side) in
                 [(Direction::Dependencies, &mut uses), (Direction::Dependents, &mut used_by)]
@@ -1075,8 +1074,15 @@ impl Details<'_> {
                 }
             }
         }
-        let ordered = |side: BTreeMap<_, Link>| {
-            let mut v: Vec<Link> = side.into_values().collect();
+        let ordered = |side: BTreeMap<(NodeIx, EdgeKind), Evidence>| {
+            let draw = |((other, kind), ev): ((NodeIx, EdgeKind), Evidence)| Link {
+                id: m.graph.node(other).id(),
+                name: m.label(other),
+                kind: kind.name(),
+                provenance: ev.provenance.name(),
+                count: ev.count,
+            };
+            let mut v: Vec<Link> = side.into_iter().map(draw).collect();
             v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.id.cmp(&b.id)));
             v
         };

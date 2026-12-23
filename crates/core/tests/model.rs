@@ -51,6 +51,16 @@ fn ancestry_is_reachability_on_every_small_history() {
     }
 }
 
+/// The longest run of commits with `c`'s patch, each an ancestor of the next, before `c`.
+fn naive_times(parents: &[Vec<u32>], patches: &[Option<u128>], c: u32) -> u32 {
+    naive_reach(parents, c)
+        .into_iter()
+        .filter(|&a| a != c && patches[a as usize] == patches[c as usize])
+        .map(|a| naive_times(parents, patches, a) + 1)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Exhaustive over every 5-commit history, trunk position, second head, and an assignment
 /// of patches that includes collisions.
 #[test]
@@ -63,12 +73,22 @@ fn partition_matches_its_definition_on_every_small_history() {
         for trunk in 0..N {
             for tip in 0..N {
                 let heads = [Head { tip, squash_patch: None }];
-                let got = partition(&dag, Some(trunk), &heads, &patches);
+                let got = partition(
+                    &dag,
+                    &Ancestry::new(&dag, Some(trunk)),
+                    Some(trunk),
+                    &heads,
+                    &patches,
+                );
                 let on_trunk = naive_reach(&parents, trunk);
                 let on_branch = naive_reach(&parents, tip);
+                let times: Vec<u32> = (0..N).map(|c| naive_times(&parents, &patches, c)).collect();
+                let twins = |a: u32, b: u32| {
+                    let (a, b) = (a as usize, b as usize);
+                    patches[a] == patches[b] && times[a] == times[b]
+                };
                 for c in 0..N {
-                    let same_on_trunk =
-                        on_trunk.iter().any(|&t| patches[t as usize] == patches[c as usize]);
+                    let same_on_trunk = on_trunk.iter().any(|&t| twins(t, c));
                     let ok = match got.class(c) {
                         Class::Trunk => on_trunk.contains(&c),
                         Class::Unreachable => !on_trunk.contains(&c) && !on_branch.contains(&c),
@@ -76,13 +96,15 @@ fn partition_matches_its_definition_on_every_small_history() {
                             !on_trunk.contains(&c)
                                 && on_branch.contains(&c)
                                 && on_trunk.contains(&as_commit)
-                                && patches[as_commit as usize] == patches[c as usize]
+                                && twins(as_commit, c)
+                                && !naive_reach(&parents, c).contains(&as_commit)
                         }
                         Class::Duplicate { of } => {
                             !on_trunk.contains(&c)
                                 && !same_on_trunk
                                 && got.class(of) == Class::Dev
-                                && patches[of as usize] == patches[c as usize]
+                                && twins(of, c)
+                                && !naive_reach(&parents, c).contains(&of)
                         }
                         Class::Dev => {
                             !on_trunk.contains(&c) && on_branch.contains(&c) && !same_on_trunk
@@ -122,7 +144,7 @@ fn squashed_branch_counts_once() {
     let dag = Dag::new(vec![vec![], vec![0], vec![1], vec![0], vec![2]], &[0, 1, 2, 3, 4]).unwrap();
     let patches = [Some(1), Some(2), Some(3), Some(99), Some(5)];
     let heads = [Head { tip: 2, squash_patch: Some(99) }, Head { tip: 4, squash_patch: Some(7) }];
-    let p = partition(&dag, Some(3), &heads, &patches);
+    let p = partition(&dag, &Ancestry::new(&dag, Some(3)), Some(3), &heads, &patches);
     assert_eq!(p.squashed_as, vec![Some(3), None]);
     assert_eq!(p.class(1), Class::Landed { as_commit: 3 });
     assert_eq!(p.class(2), Class::Landed { as_commit: 3 });
@@ -138,7 +160,7 @@ fn merges_attribute_only_what_they_bring() {
     // 0 - 1 - 4 - 6   trunk; 2 merges at 4, 5 (which had merged trunk back) at 6
     let parents = vec![vec![], vec![0], vec![0], vec![2, 1], vec![1, 2], vec![3], vec![4, 5]];
     let dag = Dag::new(parents, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
-    let p = partition(&dag, Some(6), &[], &[None; 7]);
+    let p = partition(&dag, &Ancestry::new(&dag, Some(6)), Some(6), &[], &[None; 7]);
     let t = [0, 10, 20, 30, 40, 50, 60];
     let merges: Vec<_> = flow::arrivals(&dag, Some(6), &p, &t, &t)
         .into_iter()

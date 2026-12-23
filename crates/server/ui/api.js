@@ -28,18 +28,36 @@ const live = {
   contention: () => get("api/contention"),
   coupling: () => get("api/coupling?limit=60"),
   reverts: () => get("api/reverts?limit=60"),
-  /** Calls back whenever the index is not the one last shown; reports connection state. */
-  follow(onTick, onState) {
+  /**
+   * Calls `show` whenever the index is not the one last shown, one call at a time, and again
+   * until it succeeds. Reports whether the page is up to date with a server it can reach.
+   */
+  follow(show, onState) {
     const events = new EventSource("api/events");
-    let seen = null;
-    events.onopen = () => onState(true);
-    events.onerror = () => onState(false);
-    events.onmessage = (e) => {
-      const tick = JSON.parse(e.data);
+    let shown = null, latest = null, busy = false;
+    const report = (ok) => onState(ok && events.readyState === EventSource.OPEN);
+    const catchUp = async () => {
+      if (busy) return;
+      busy = true;
       // The first event says where things stand, which may be past what the page loaded.
-      if (tick.generation !== (seen ?? loaded)) onTick(tick);
-      seen = tick.generation;
+      for (let wait = 1000; latest.generation !== (shown ?? loaded);) {
+        const tick = latest;
+        try {
+          await show(tick);
+          shown = tick.generation;
+          wait = 1000;
+          report(true);
+        } catch {
+          report(false);
+          await new Promise((done) => setTimeout(done, wait));
+          wait = Math.min(wait * 2, 30_000);
+        }
+      }
+      busy = false;
     };
+    events.onopen = () => report(!busy);
+    events.onerror = () => report(false);
+    events.onmessage = (e) => { latest = JSON.parse(e.data); catchUp(); };
   },
 };
 

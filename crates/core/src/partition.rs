@@ -3,7 +3,7 @@
 //! Only reachability and content decide. Branch names never do: a head is a commit, and
 //! its name is carried by callers purely for display.
 
-use crate::dag::{CommitSet, Dag};
+use crate::dag::{Ancestry, CommitSet, Dag};
 use crate::{CommitIx, Digest};
 use std::collections::HashMap;
 
@@ -56,19 +56,27 @@ impl Partition {
 ///
 /// `patches[c]` is the patch identity of commit `c`, or `None` when it has no
 /// attributable change of its own (merges, empty commits, shallow boundaries).
+///
+/// Nothing is ever a copy of its own ancestor. A line of history that makes a change, reverts
+/// it and makes it again did the work twice, so twins are matched by patch *and* by how often
+/// their own history had made that change before: a first time with a first, a second with a
+/// second.
 pub fn partition(
     dag: &Dag,
+    ancestry: &Ancestry,
     trunk: Option<CommitIx>,
     heads: &[Head],
     patches: &[Option<Digest>],
 ) -> Partition {
     let on_trunk = dag.reachable(trunk);
 
-    // Earliest trunk commit wins when the same patch landed repeatedly.
-    let mut landed: HashMap<Digest, CommitIx> = HashMap::new();
+    let times = repetitions(dag, ancestry, patches);
+    let mut on_trunk_as: HashMap<Digest, Vec<CommitIx>> = HashMap::new();
+    let mut landed: HashMap<(Digest, u32), CommitIx> = HashMap::new();
     for &c in dag.order() {
         if let (true, Some(patch)) = (on_trunk.contains(c), patches[c as usize]) {
-            landed.entry(patch).or_insert(c);
+            on_trunk_as.entry(patch).or_default().push(c);
+            landed.entry((patch, times[c as usize])).or_insert(c);
         }
     }
 
@@ -78,7 +86,9 @@ pub fn partition(
             if on_trunk.contains(h.tip) {
                 return None;
             }
-            h.squash_patch.and_then(|p| landed.get(&p).copied())
+            // The earliest one that the branch was not built on.
+            let candidates = on_trunk_as.get(&h.squash_patch?)?;
+            candidates.iter().copied().find(|&t| !ancestry.has_seen(h.tip, t))
         })
         .collect();
 
@@ -101,12 +111,12 @@ pub fn partition(
     }
 
     let reachable = dag.reachable(trunk.into_iter().chain(heads.iter().map(|h| h.tip)));
-    let mut first: HashMap<Digest, CommitIx> = HashMap::new();
+    let mut first: HashMap<(Digest, u32), CommitIx> = HashMap::new();
     for &c in dag.order() {
         if !reachable.contains(c) || classes[c as usize] != Class::Unreachable {
             continue;
         }
-        classes[c as usize] = match patches[c as usize] {
+        classes[c as usize] = match patches[c as usize].map(|p| (p, times[c as usize])) {
             None => Class::Dev,
             Some(p) => match (landed.get(&p), first.get(&p)) {
                 (Some(&as_commit), _) => Class::Landed { as_commit },
@@ -120,4 +130,28 @@ pub fn partition(
     }
 
     Partition { classes, trunk: on_trunk, squashed_as }
+}
+
+/// Per commit: how many commits with the same patch lie one after another in its history.
+fn repetitions(dag: &Dag, ancestry: &Ancestry, patches: &[Option<Digest>]) -> Vec<u32> {
+    let mut times = vec![0; patches.len()];
+    let mut earlier: HashMap<Digest, (u32, Vec<CommitIx>)> = HashMap::new();
+    for &c in dag.order() {
+        let Some(patch) = patches[c as usize] else { continue };
+        let (most, made) = earlier.entry(patch).or_default();
+        let mut own = 0;
+        // Latest first: along one line of history the first hit is already the answer.
+        for &a in made.iter().rev() {
+            if own == *most {
+                break;
+            }
+            if times[a as usize] >= own && ancestry.has_seen(c, a) {
+                own = times[a as usize] + 1;
+            }
+        }
+        times[c as usize] = own;
+        *most = (*most).max(own + 1);
+        made.push(c);
+    }
+    times
 }

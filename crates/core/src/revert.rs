@@ -41,6 +41,15 @@ pub struct Reverts {
     /// Commits that put at least one symbol back into an earlier state without being an
     /// exact undo, with the symbols concerned.
     pub partial: Vec<(CommitIx, Vec<KeyIx>)>,
+    /// How many of the scanned commits changed anything, and so could be undone.
+    pub changed: usize,
+}
+
+/// A commit that could still be undone.
+struct Made {
+    commit: CommitIx,
+    /// Who undid it already. That holds only for commits which have seen one of them.
+    undone_by: Vec<CommitIx>,
 }
 
 /// Scan `commits` (any subset of the DAG, usually trunk) for undone work.
@@ -54,8 +63,8 @@ pub fn detect(
     include: impl Fn(CommitIx) -> bool,
 ) -> Reverts {
     let mut out = Reverts::default();
-    // Change set -> commits that made it and have not been undone, latest last.
-    let mut open: HashMap<Vec<Transition>, Vec<CommitIx>> = HashMap::new();
+    // Change set -> commits that made it, latest last.
+    let mut open: HashMap<Vec<Transition>, Vec<Made>> = HashMap::new();
     let mut was_revert: HashSet<CommitIx> = HashSet::new();
     // State a symbol was in -> commits that ended it.
     let mut past: HashMap<(KeyIx, Digest), Vec<CommitIx>> = HashMap::new();
@@ -65,14 +74,19 @@ pub fn detect(
         if changes.is_empty() || !include(c) {
             continue;
         }
+        out.changed += 1;
         let mut forward = changes.clone();
         forward.sort_unstable();
         let mut inverse: Vec<Transition> = changes.iter().map(|t| t.inverse()).collect();
         inverse.sort_unstable();
 
         let undone = open.get_mut(&inverse).and_then(|made| {
-            let latest = made.iter().rposition(|&of| ancestry.has_seen(c, of))?;
-            Some(made.remove(latest))
+            let latest = made.iter_mut().rev().find(|m| {
+                ancestry.has_seen(c, m.commit)
+                    && !m.undone_by.iter().any(|&by| ancestry.has_seen(c, by))
+            })?;
+            latest.undone_by.push(c);
+            Some(latest.commit)
         });
         if let Some(of) = undone {
             let kind = if was_revert.contains(&of) { UndoKind::Reapply } else { UndoKind::Revert };
@@ -100,7 +114,7 @@ pub fn detect(
                 past.entry((t.key, old)).or_default().push(c);
             }
         }
-        open.entry(forward).or_default().push(c);
+        open.entry(forward).or_default().push(Made { commit: c, undone_by: Vec::new() });
     }
     out
 }
@@ -129,7 +143,20 @@ mod tests {
         //    \--- 2 (11 -> 10) ---/      2 never saw 1
         let dag = Dag::new(vec![vec![], vec![0], vec![0], vec![1, 2]], &[0, 1, 2, 3]).unwrap();
         let history = [vec![t(1, 0, 10)], vec![t(1, 10, 11)], vec![t(1, 11, 10)], vec![]];
-        assert_eq!(detect(&dag, &history), Reverts::default());
+        assert_eq!(detect(&dag, &history), Reverts { changed: 3, ..Default::default() });
+    }
+
+    #[test]
+    fn two_branches_can_undo_the_same_commit() {
+        //   0 --- 1 (10 -> 11) --- 2 (11 -> 10) --- 4
+        //                      \--- 3 (11 -> 10) ---/
+        let dag = Dag::new(vec![vec![], vec![0], vec![1], vec![1], vec![2, 3]], &[0; 5]).unwrap();
+        let undo = vec![t(1, 11, 10)];
+        let history = [vec![t(1, 0, 10)], vec![t(1, 10, 11)], undo.clone(), undo, vec![]];
+        let r = detect(&dag, &history);
+        let revert = |by| Undo { by, of: 1, kind: UndoKind::Revert };
+        assert_eq!(r.exact, vec![revert(2), revert(3)]);
+        assert!(r.partial.is_empty());
     }
 
     #[test]

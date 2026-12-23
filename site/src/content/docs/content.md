@@ -44,7 +44,8 @@ the file it was in, or for the closest directory that is left if the file is gon
 - **Partial**: a commit that puts at least one symbol back into an earlier state.
 
 Messages are never read. `git revert` with the message rewritten is found, and "revert" in the
-message of an ordinary commit is ignored. Only exact reverts count in the revert rate. A partial
+message of an ordinary commit is ignored. Only exact reverts count in the revert rate, which is
+their share of the trunk commits that changed anything, moves included. A partial
 restoration is often ordinary work, and with release branches merged in turn it is routine.
 
 ## Squashes and rebases
@@ -53,6 +54,9 @@ A branch is landed when trunk contains its tip, or when some trunk commit makes 
 that the whole branch makes, or when each of its commits has a twin on trunk. Changes are compared
 by the lines added and removed and by the symbols those lines are in, not by line number or by
 the lines around them. That is a little more forgiving of a rebase than `git patch-id`.
+
+A commit is never a twin of something it was built on. Making a change again after it was reverted
+is new work, on a branch as well as on trunk, and the second attempt is matched with trunk's second.
 
 This needs the branch to still exist somewhere in your clone. If the branch was squashed *and*
 deleted, git holds no trace of it, and cgraph counts one direct commit. If the squash was edited,

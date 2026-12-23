@@ -127,6 +127,44 @@ try {
   await late.waitForFunction(() => window.cgraph?.map.nodes.some((n) => n.name === "late"));
   await late.close();
 
+  // The connection drops while a refresh is loading: it has to be tried again without news.
+  const flaky = await browser.newPage();
+  await flaky.goto(base);
+  await flaky.waitForFunction(() => window.cgraph?.settled && document.getElementById("live").className === "on");
+  let dropped = 0;
+  await flaky.route("**/api/map", (route) => (dropped++ ? route.continue() : route.abort()));
+  commit({ "again.py": "def again():\n    return 1\n" }, "Drop out");
+  await flaky.waitForFunction(() => window.cgraph.map.nodes.some((n) => n.name === "again"));
+  await flaky.waitForFunction(() => document.getElementById("live").className === "on");
+  assert.equal(dropped, 2);
+  await flaky.close();
+
+  // Answers that arrive after the question has changed.
+  const slow = await browser.newPage();
+  const held = [];
+  const hold = (route) => new Promise((done) => held.push(async () => { await route.continue(); done(); }));
+  const release = async (path) => { const answered = slow.waitForResponse(path); await held.shift()(); await (await answered).finished(); await slow.waitForTimeout(100); };
+  const until = async (n) => { while (held.length < n) await slow.waitForTimeout(20); };
+  await slow.goto(`${base}/#/hot`);
+  await slow.locator("tbody tr").first().waitFor();
+  await slow.route("**/api/hot?*q=checkout*", hold);
+  await slow.getByLabel("Filter by path or name").fill("checkout");
+  await until(1);
+  await slow.getByLabel("Filter by path or name").fill("tax");
+  await slow.waitForFunction(() => { const rows = [...document.querySelectorAll("tbody tr")]; return rows.length && rows.every((r) => /tax/.test(r.innerText)); });
+  await release(/api\/hot\?.*q=checkout/);
+  assert.match(await slow.locator("tbody").innerText(), /tax/, "an old filter's answer replaced a newer one");
+  await slow.route("**/api/{contention,reverts}*", hold);
+  for (const [name, path] of [["Branches", /api\/contention/], ["Flow", /api\/reverts/]]) {
+    await slow.getByRole("link", { name }).click();
+    await until(1);
+    await slow.getByRole("link", { name: "Hot", exact: true }).click();
+    await slow.locator("tbody tr").first().waitFor();
+    await release(path);
+    assert.equal(await slow.locator("#page h1").innerText(), "Hot", `${name} took over the page that was opened after it`);
+  }
+  await slow.close();
+
   const small = await open(base, { width: 390, height: 780 });
   await small.locator(".rank li").first().waitFor();
   assert.ok(await small.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the page scrolls sideways on a phone");

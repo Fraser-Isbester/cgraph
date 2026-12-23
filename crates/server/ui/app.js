@@ -11,8 +11,10 @@ const LENSES = [
 ];
 const HALF_LIVES = [[2, "2 days"], [7, "1 week"], [14, "2 weeks"], [30, "1 month"], [90, "3 months"], [365, "1 year"]];
 
-let detailSeq = 0;
-const state = { lens: "dev", halfLife: 14, map: null, timeline: null, overview: null, view: null, playing: false, seq: 0 };
+// Goes up with everything that replaces the panel or the page, so that a late answer can tell
+// that nobody is waiting for it any more.
+let viewSeq = 0;
+const state = { lens: "dev", halfLife: 14, map: null, timeline: null, overview: null, view: null, playing: false };
 
 const names = (id) => {
   const [place, symbol] = splitId(id);
@@ -75,9 +77,7 @@ function header() {
 
 /** Something was committed. Bring every view up to date and show where it landed. */
 async function refresh(tick) {
-  const seq = ++state.seq;
   const [overview, map, timeline] = await Promise.all([api.overview(state.halfLife), api.map(), api.timeline()]);
-  if (seq !== state.seq) return; // A newer one is on its way.
   const wasNow = state.view && state.view.time >= state.map.latest;
   Object.assign(state, { overview, map, timeline });
   header();
@@ -87,13 +87,14 @@ async function refresh(tick) {
     timeStrip();
     state.view.pulse(tick.pulse);
   }
+  if (overview.half_life_days !== state.halfLife) recount(); // Changed while this was loading.
   route();
 }
 
 // ---- routing ----
 
 function route() {
-  detailSeq++; // An answer still on its way belongs to the page being left.
+  viewSeq++;
   const [, name = "map", ...rest] = location.hash.split("/");
   const id = rest.length ? decodeURIComponent(rest.join("/")) : null;
   document.querySelectorAll("nav a").forEach((a) => {
@@ -231,8 +232,8 @@ async function recount() {
   const id = selectedId();
   if (id) detailPanel(id); else hottestPanel();
   if (api.isStatic) return;
-  const halfLife = state.halfLife, overview = await api.overview(halfLife);
-  if (halfLife !== state.halfLife) return;
+  const halfLife = state.halfLife, before = state.overview, overview = await api.overview(halfLife);
+  if (halfLife !== state.halfLife || before !== state.overview) return; // Something newer is there.
   state.overview = overview;
   hottestIfOpen();
 }
@@ -240,13 +241,13 @@ async function recount() {
 const selectedId = () => { const at = location.hash.split("/").slice(2).join("/"); return at ? decodeURIComponent(at) : null; };
 
 async function detailPanel(id) {
-  const seq = ++detailSeq, panel = $("panel");
+  const seq = ++viewSeq, panel = $("panel");
   let d;
   try { d = await api.detail(id, state.halfLife); } catch (e) {
-    if (seq === detailSeq) panel.replaceChildren(h("a", { class: "back", href: "#/map" }, "Back"), h("h2", {}, names(id)), failure(e));
+    if (seq === viewSeq) panel.replaceChildren(h("a", { class: "back", href: "#/map" }, "Back"), h("h2", {}, names(id)), failure(e));
     return;
   }
-  if (seq !== detailSeq) return;
+  if (seq !== viewSeq) return;
   const [place, symbol] = splitId(d.id);
   const parts = place.split(":").slice(1).join(":").split("/");
   const crumbs = parts.map((p, i) => [i ? "/" : "", i === parts.length - 1 && !symbol ? p : node(`${d.repo}:${parts.slice(0, i + 1).join("/")}`, p)]);
@@ -324,14 +325,24 @@ async function hotPage() {
   const choose = (key, options) => h("div", { class: "segmented", role: "group" }, options.map(([value, text, title]) =>
     h("button", { type: "button", title, "aria-pressed": String(hot[key] === value), onclick: () => { hot[key] = value; hotPage(); } }, text)));
   let wait;
-  const filter = h("input", { type: "search", placeholder: "Filter by path or name", "aria-label": "Filter by path or name", value: hot.q, oninput: () => { hot.q = filter.value; clearTimeout(wait); wait = setTimeout(load, 150); } });
+  const filter = h("input", { type: "search", placeholder: "Filter by path or name", "aria-label": "Filter by path or name", value: hot.q, oninput: () => {
+    hot.q = filter.value;
+    viewSeq++;
+    clearTimeout(wait);
+    wait = setTimeout(() => { if (filter.isConnected) load(); }, 150);
+  } });
   page(h("h1", {}, "Hot"), h("p", { class: "lead" }, `Code ranked by recent structural change. Formatting, comments and pure moves do not count, and neither do generated or vendored files. A change loses half its heat every ${api.isStatic ? state.overview.half_life_days : state.halfLife} days.`),
     h("div", { class: "filters" },
       choose("lens", [...LENSES, ["risk", "Risk", "Activity weighted by how much depends on it"]]),
       choose("level", [["symbol", "Symbols"], ["file", "Files"], ["dir", "Directories"]]), filter), body);
   async function load() {
+    const seq = ++viewSeq;
     let rows;
-    try { rows = await api.hot({ lens: hot.lens, level: hot.level, q: hot.q, limit: 100, half_life_days: state.halfLife }); } catch (e) { body.replaceChildren(failure(e)); return; }
+    try { rows = await api.hot({ lens: hot.lens, level: hot.level, q: hot.q, limit: 100, half_life_days: state.halfLife }); } catch (e) {
+      if (seq === viewSeq) body.replaceChildren(failure(e));
+      return;
+    }
+    if (seq !== viewSeq) return;
     if (!rows.length) { body.replaceChildren(h("p", { class: "empty" }, hot.lens === "delta" ? "Every branch has landed." : "Nothing matches.")); return; }
     const max = rows[0].score;
     body.replaceChildren(h("div", { class: "scroll" }, h("table", {},
@@ -347,9 +358,14 @@ async function hotPage() {
 }
 
 async function branchesPage() {
+  const seq = ++viewSeq;
   page(h("h1", {}, "Branches"));
   let c;
-  try { c = await api.contention(); } catch (e) { page(h("h1", {}, "Branches"), failure(e)); return; }
+  try { c = await api.contention(); } catch (e) {
+    if (seq === viewSeq) page(h("h1", {}, "Branches"), failure(e));
+    return;
+  }
+  if (seq !== viewSeq) return;
   const active = c.branches.filter((b) => b.state === "active"), rest = c.branches.length - active.length;
   const stale = c.branches.filter((b) => b.state === "stale").length;
   page(h("h1", {}, "Branches"),
@@ -367,9 +383,14 @@ async function branchesPage() {
 }
 
 async function flowPage() {
+  const seq = ++viewSeq;
   page(h("h1", {}, "Flow"));
   let reverts, coupling;
-  try { [reverts, coupling] = await Promise.all([api.reverts(), api.coupling()]); } catch (e) { page(h("h1", {}, "Flow"), failure(e)); return; }
+  try { [reverts, coupling] = await Promise.all([api.reverts(), api.coupling()]); } catch (e) {
+    if (seq === viewSeq) page(h("h1", {}, "Flow"), failure(e));
+    return;
+  }
+  if (seq !== viewSeq) return;
   const { flow, reverts: undone, branches } = state.overview, { buckets, step } = state.timeline;
   const span = (s) => (s == null ? "unknown" : s < 3600 ? `${Math.round(s / 60)} min` : s < 172800 ? `${(s / 3600).toFixed(1)} h` : `${(s / 86400).toFixed(1)} d`);
   const tile = (value, name, note) => h("div", { class: "tile" }, h("b", {}, value), h("span", {}, name), h("small", {}, note));

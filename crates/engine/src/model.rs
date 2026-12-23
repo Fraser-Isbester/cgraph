@@ -283,7 +283,8 @@ fn build_repo(
         .map(|h| Ok(partition::Head { tip: find(&h.oid)?, squash_patch: h.squash_patch }))
         .collect::<Result<_>>()?;
     let dag = Dag::new(parents, &commit_times)?;
-    let partition = partition::partition(&dag, trunk, &heads, &patches);
+    let ancestry = Ancestry::new(&dag, trunk);
+    let partition = partition::partition(&dag, &ancestry, trunk, &heads, &patches);
 
     // Intern names. Changes are taken out of the commits; only the summary stays.
     let mut keys: Vec<(String, String)> = Vec::new();
@@ -318,7 +319,6 @@ fn build_repo(
         .collect();
 
     let on_trunk = |c: CommitIx| partition.class(c) == Class::Trunk;
-    let ancestry = Ancestry::new(&dag, trunk);
     let mut moves: Vec<Move> = Vec::new();
     for (c, list) in changes.iter().enumerate() {
         let commit = c as CommitIx;
@@ -382,9 +382,12 @@ fn build_repo(
         node_id(&repo.name, path, qual)
     };
     let before = graph.nodes.len() as NodeIx;
-    for (&key, &kind) in &added {
-        if graph.find(&place(key)).is_none() {
-            let (path, qual) = &keys[key as usize];
+    // A name sorts after the names it is nested in, so every container is there first.
+    let mut added: Vec<(&(String, String), NodeKind)> =
+        added.into_iter().map(|(key, kind)| (&keys[key as usize], kind)).collect();
+    added.sort_unstable_by_key(|(key, _)| *key);
+    for ((path, qual), kind) in added {
+        if graph.find(&node_id(&repo.name, path, qual)).is_none() {
             graph.pending(&repo.name, path, qual, kind);
         }
     }

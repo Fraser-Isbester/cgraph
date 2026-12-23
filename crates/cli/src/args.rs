@@ -213,8 +213,13 @@ pub fn moment(text: &str) -> Result<i64, String> {
     if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return Err(bad());
     }
+    let start = days_from_civil(year, month, day) * DAY;
+    // The 31st of February comes back as a day in March.
+    if date(start) != format!("{year:04}-{month:02}-{day:02}") {
+        return Err(bad());
+    }
     // End of that day, UTC: "as of the 30th" includes the 30th.
-    Ok((days_from_civil(year, month, day) + 1) * DAY - 1)
+    Ok(start + DAY - 1)
 }
 
 /// Howard Hinnant's algorithm.
@@ -268,7 +273,9 @@ mod tests {
             let text = date(day * DAY);
             assert_eq!(moment(&text), Ok((day + 1) * DAY - 1), "{text}");
         }
-        assert!(moment("2024-13-01").is_err());
+        for wrong in ["2024-13-01", "2025-02-29", "2025-02-31", "2025-04-31", "2025-00-10"] {
+            assert!(moment(wrong).is_err(), "{wrong}");
+        }
         assert!(moment("yesterday").is_err());
     }
 }

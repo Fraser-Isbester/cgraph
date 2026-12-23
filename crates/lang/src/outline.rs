@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 /// Bump when hashes or outlines change meaning. Stores built by another version re-index.
-pub const EXTRACTOR_VERSION: u32 = 2;
+pub const EXTRACTOR_VERSION: u32 = 3;
 
 /// Files above this size are tracked as opaque blobs. Hand-written source does not get
 /// this large, and parsing machine-written megabytes buys no insight.
@@ -575,10 +575,15 @@ impl<'t> Builder<'t> {
             return false;
         }
         match kind {
-            // A bare string statement does nothing: it is a docstring.
+            // A bare string statement does nothing: it is a docstring. An f-string runs the
+            // code inside it.
             "expression_statement" => {
-                node.named_child_count() != 1
-                    || node.named_child(0).is_none_or(|c| c.kind() != "string")
+                let inert = |c: Node| {
+                    let mut cursor = c.walk();
+                    c.kind() == "string"
+                        && !c.named_children(&mut cursor).any(|part| part.kind() == "interpolation")
+                };
+                node.named_child_count() != 1 || !node.named_child(0).is_some_and(inert)
             }
             // Go wrappers around declarations that are all symbols in their own right.
             "type_declaration" | "const_declaration" | "var_declaration" | "var_spec_list" => {
