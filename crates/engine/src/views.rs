@@ -367,6 +367,11 @@ pub const STALE_AFTER: i64 = 90 * DAY;
 const RECENT: i64 = 90 * DAY;
 
 impl RepoModel {
+    /// Every branch but trunk itself, along with any others at exactly the same commit.
+    fn side_branches(&self) -> impl Iterator<Item = &crate::model::Branch> {
+        self.branches.iter().filter(|b| Some(self.commits[b.tip as usize].oid) != self.repo.trunk)
+    }
+
     fn state(&self, branch: &crate::model::Branch, latest: i64) -> &'static str {
         if branch.on_trunk || branch.squashed_as.is_some() || branch.ahead == 0 {
             "landed"
@@ -404,14 +409,14 @@ impl Model {
                     commits_on_trunk: of(|c| c == Class::Trunk),
                     commits_in_flight: of(|c| c == Class::Dev),
                     authors: r.commits.iter().map(|c| &c.email).collect::<HashSet<_>>().len(),
-                    branches: r.branches.len(),
+                    branches: r.side_branches().count(),
                     first: r.commits.iter().map(|c| c.commit_time).min(),
                     last: r.commits.iter().map(|c| c.commit_time).max(),
                 }
             })
             .collect();
         let mut branches = BranchSummary::default();
-        for (r, b) in self.repos.iter().flat_map(|r| r.branches.iter().map(move |b| (r, b))) {
+        for (r, b) in self.repos.iter().flat_map(|r| r.side_branches().map(move |b| (r, b))) {
             match r.state(b, self.latest) {
                 "active" => branches.active += 1,
                 "stale" => branches.stale += 1,
@@ -732,7 +737,7 @@ impl Model {
                 caller: self.graph.node(c.caller).id(),
                 used_on: name(c.caller_branch),
             }));
-            for b in &r.branches {
+            for b in r.side_branches() {
                 let at = active.iter().position(|a| std::ptr::eq(*a, b));
                 out.branches.push(BranchRow {
                     repo: r.repo.name.clone(),

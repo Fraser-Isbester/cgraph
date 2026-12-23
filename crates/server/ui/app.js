@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { ago, area, columns, count, day, h, legend, moment } from "./charts.js";
-import { GraphView, heatColor } from "./graph.js";
+import { GraphView, heatColor, ramp } from "./graph.js";
 
 const $ = (id) => document.getElementById(id);
 const CI = "var(--ci)", DEV = "var(--dev)";
@@ -62,7 +62,7 @@ async function start() {
   if (api.isStatic) $("live").textContent = `snapshot of ${day(state.map.latest)}`;
 }
 
-const insets = () => (innerWidth > 900 ? { left: 0, right: 0, top: 62, bottom: 100 } : { left: 0, right: 0, top: 0, bottom: 110 });
+const insets = () => (innerWidth > 900 ? { left: 0, right: 0, top: 62, bottom: 100 } : { left: 0, right: 0, top: 88, bottom: 84 });
 
 function header() {
   const repos = state.overview.generated_from;
@@ -119,14 +119,14 @@ function controls() {
       state.lens = key; state.view.setLens(key); controls(); hottestIfOpen();
     } }, text)));
   const life = h("label", { title: "Time for a change to lose half its heat" }, "Half-life ",
-    h("select", { onchange: (e) => { state.halfLife = Number(e.target.value); state.view.setHalfLife(state.halfLife); hottestIfOpen(); } },
+    h("select", { onchange: (e) => { state.halfLife = Number(e.target.value); state.view.setHalfLife(state.halfLife); recount(); } },
       HALF_LIVES.map(([days, text]) => h("option", { value: days, selected: days === state.halfLife }, text))));
   const toggle = (key, text) => h("label", {},
     h("input", { type: "checkbox", checked: state.view.show[key], onchange: (e) => state.view.setShow(key, e.target.checked) }), text);
   $("controls").replaceChildren(lens, life, toggle("external", "Packages"), toggle("other", "Other files"),
     h("button", { type: "button", class: "plain", onclick: () => state.view.fit() }, "Fit"));
 
-  const swatches = [0, 0.25, 0.6, 1.2, 2.2, 4].map((v) => h("i", { style: { background: heatColor(v) } }));
+  const swatches = [0, 0.2, 0.4, 0.6, 0.8, 0.95].map((v) => h("i", { style: { background: ramp(v) } }));
   $("legend").replaceChildren(
     h("span", { class: "ramp" }, "cold", swatches, "hot"),
     h("span", {}, h("i", { class: "ring" }), "unlanded work"),
@@ -211,7 +211,7 @@ function hottestPanel() {
   const past = state.view && state.view.time < state.map.latest;
   $("panel").replaceChildren(
     h("h2", {}, past ? `Hottest on ${day(state.view.time)}` : "Hottest now"),
-    h("p", { class: "dim" }, `Half of all recent activity is in ${count(focus.half_of_heat_in)} of ${count(focus.symbols)} symbols. ${count(focus.cold)} have gone cold.`),
+    past || state.overview.half_life_days !== state.halfLife ? "" : h("p", { class: "dim" }, `Half of all recent activity is in ${count(focus.half_of_heat_in)} of ${count(focus.symbols)} symbols. ${count(focus.cold)} have gone cold.`),
     rows.length ? h("ol", { class: "rank" }, rows.map((r) => h("li", {},
       h("a", { href: linkTo(r.node.id), title: r.node.id },
         h("span", { class: "name" }, r.node.name),
@@ -219,9 +219,22 @@ function hottestPanel() {
         h("span", { class: "bar" },
           r.ci > 0.004 ? h("i", { style: { width: `${(r.ci / max) * 100}%`, background: CI } }) : null,
           r.delta > 0.004 ? h("i", { style: { width: `${(r.delta / max) * 100}%`, background: DEV } }) : null),
-        h("span", { class: "path" }, splitId(r.node.id)[0].split(":").slice(1).join(":")))))) : h("p", { class: "empty" }, "Nothing had been touched yet."),
+        h("span", { class: "path" }, splitId(r.node.id)[0].split(":").slice(1).join(":")))))) : h("p", { class: "empty" }, "Everything was cold. A longer half-life remembers further back."),
     rows.length ? legend([{ name: "trunk", color: CI }, { name: "unlanded", color: DEV }]) : "");
 }
+
+/** Numbers that the server works out depend on the half-life too. */
+async function recount() {
+  const id = selectedId();
+  if (id) detailPanel(id); else hottestPanel();
+  if (api.isStatic) return;
+  const halfLife = state.halfLife, overview = await api.overview(halfLife);
+  if (halfLife !== state.halfLife) return;
+  state.overview = overview;
+  hottestIfOpen();
+}
+
+const selectedId = () => { const at = location.hash.split("/").slice(2).join("/"); return at ? decodeURIComponent(at) : null; };
 
 let detailSeq = 0;
 async function detailPanel(id) {
@@ -236,7 +249,6 @@ async function detailPanel(id) {
   const parts = place.split(":").slice(1).join(":").split("/");
   const crumbs = parts.map((p, i) => [i ? "/" : "", i === parts.length - 1 && !symbol ? p : node(`${d.repo}:${parts.slice(0, i + 1).join("/")}`, p)]);
   const blast = d.blast_radius.reduce((a, b) => a + b, 0);
-  const latest = state.map.latest;
   const links = (title, list) => list.length ? section(`${title} (${count(list.length)})`,
     h("ul", { class: "links" }, more(list, 10, (l) => h("li", {}, node(l.id, l.name), h("span", { class: "dim" }, ` ${l.kind.replace("_", " ")}${l.provenance === "inferred" ? ", by name only" : ""}`))))) : null;
   panel.replaceChildren(...[
@@ -246,7 +258,7 @@ async function detailPanel(id) {
     h("dl", { class: "facts" },
       fact("Trunk heat", d.ci.toFixed(2)), fact("Unlanded", d.delta.toFixed(2)),
       fact("Commits", count(d.commits)), fact("Authors", count(d.authors_count ?? d.authors.length)),
-      fact("Last change", d.last_touched ? ago(latest - d.last_touched) : "never"), fact("Trend", trend(d.momentum))),
+      fact("Last change", d.last_touched ? day(d.last_touched) : "never"), fact("Trend", trend(d.momentum))),
     d.versions.length ? h("p", {}, `Locked at ${d.versions.join(", ")}`) : null,
     d.in_flight_on.length ? h("p", { class: "note" }, `Being changed on ${d.in_flight_on.join(", ")}`) : null,
     blast ? section("Blast radius", h("p", {}, `A change here could reach ${count(blast)} ${blast === 1 ? "place" : "places"}.`), steps(d.blast_radius)) : null,
@@ -310,7 +322,7 @@ async function hotPage() {
     h("button", { type: "button", title, "aria-pressed": String(hot[key] === value), onclick: () => { hot[key] = value; hotPage(); } }, text)));
   let wait;
   const filter = h("input", { type: "search", placeholder: "Filter by path or name", "aria-label": "Filter by path or name", value: hot.q, oninput: () => { hot.q = filter.value; clearTimeout(wait); wait = setTimeout(load, 150); } });
-  page(h("h1", {}, "Hot"), h("p", { class: "lead" }, "Code ranked by recent structural change. Formatting, comments and pure moves do not count, and neither do generated or vendored files."),
+  page(h("h1", {}, "Hot"), h("p", { class: "lead" }, `Code ranked by recent structural change. Formatting, comments and pure moves do not count, and neither do generated or vendored files. A change loses half its heat every ${api.isStatic ? state.overview.half_life_days : state.halfLife} days.`),
     h("div", { class: "filters" },
       choose("lens", [...LENSES, ["risk", "Risk", "Activity weighted by how much depends on it"]]),
       choose("level", [["symbol", "Symbols"], ["file", "Files"], ["dir", "Directories"]]), filter), body);
@@ -318,7 +330,7 @@ async function hotPage() {
     let rows;
     try { rows = await api.hot({ lens: hot.lens, level: hot.level, q: hot.q, limit: 100, half_life_days: state.halfLife }); } catch (e) { body.replaceChildren(failure(e)); return; }
     if (!rows.length) { body.replaceChildren(h("p", { class: "empty" }, hot.lens === "delta" ? "Every branch has landed." : "Nothing matches.")); return; }
-    const max = rows[0].score, latest = state.map.latest;
+    const max = rows[0].score;
     body.replaceChildren(h("div", { class: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ["Name", "Heat", "Trunk", "Unlanded", "Trend", "Commits", "Authors", "Users", "Last change"].map((t, i) => h("th", { scope: "col", class: i > 1 ? "num" : "" }, t)))),
       h("tbody", {}, rows.map((r) => h("tr", {},
@@ -326,7 +338,7 @@ async function hotPage() {
         h("td", { class: "heat" }, h("span", { class: "bar" }, h("i", { style: { width: `${(r.score / max) * 100}%`, background: heatColor(r.dev) } })), r.score.toFixed(2)),
         h("td", { class: "num" }, r.ci.toFixed(2)), h("td", { class: "num" }, r.delta > 0 ? r.delta.toFixed(2) : "0"),
         h("td", { class: "num" }, trend(r.momentum)), h("td", { class: "num" }, count(r.commits)), h("td", { class: "num" }, count(r.authors)), h("td", { class: "num" }, count(r.dependents)),
-        h("td", { class: "num" }, r.last_touched ? ago(latest - r.last_touched) : "")))))));
+        h("td", { class: "num" }, r.last_touched ? day(r.last_touched) : "")))))));
   }
   load();
 }
@@ -336,14 +348,15 @@ async function branchesPage() {
   let c;
   try { c = await api.contention(); } catch (e) { page(h("h1", {}, "Branches"), failure(e)); return; }
   const active = c.branches.filter((b) => b.state === "active"), rest = c.branches.length - active.length;
+  const stale = c.branches.filter((b) => b.state === "stale").length;
   page(h("h1", {}, "Branches"),
     h("p", { class: "lead" }, "Work that has not reached trunk, and where it collides. Squashed and rebased branches are recognised by content and count as landed."),
     active.length ? h("div", { class: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ["Branch", "Commits ahead", "Symbols changed", "Also changed elsewhere", "Last commit"].map((t, i) => h("th", { scope: "col", class: i && i < 4 ? "num" : "" }, t)))),
       h("tbody", {}, active.map((b) => h("tr", {}, h("th", { scope: "row", class: "mono" }, b.name), h("td", { class: "num" }, count(b.ahead)), h("td", { class: "num" }, count(b.symbols)),
         h("td", { class: "num" }, b.contended ? h("strong", { class: "warn" }, count(b.contended)) : "0"),
-        h("td", {}, b.last.subject, h("div", { class: "path" }, `${b.last.author} · ${day(b.last.time)}`))))))) : h("p", { class: "empty" }, "No branch has unlanded work."),
-    rest ? h("p", { class: "dim" }, `${count(rest)} more ${rest === 1 ? "branch has" : "branches have"} landed or been quiet for 90 days.`) : null,
+        h("td", {}, b.last.subject, h("div", { class: "path" }, `${b.last.author} · ${day(b.last.time)}`))))))) : h("p", { class: "empty" }, "No active branch has unlanded work."),
+    rest ? h("p", { class: "dim" }, `Not listed: ${count(rest - stale)} landed, and ${count(stale)} with no commit in the 90 days before the latest one.`) : null,
     c.overlaps.length ? section("Changed on several branches", h("ul", { class: "cards" }, more(c.overlaps, 20, (o) =>
       h("li", {}, node(o.id, o.name), h("div", { class: "path" }, o.path), h("div", { class: "tags" }, o.branches.map((b) => h("span", { class: "tag" }, b))))))) : null,
     c.crossings.length ? section("Changed on one branch, relied on by another", h("ul", { class: "cards" }, more(c.crossings, 20, (x) =>
@@ -372,7 +385,7 @@ async function flowPage() {
       section("Arrivals on trunk", columns(buckets, step, [{ key: "arrivals", name: "arrivals", color: CI }], { height: 110, label: "Arrivals on trunk over time" })),
     ] : null,
     section("Undone work", reverts.length ? h("ul", { class: "history wide" }, more(reverts, 12, (r) => h("li", {}, h("span", { class: "tag" }, r.kind), " ", h("span", { class: "subject" }, r.by.subject),
-      h("span", { class: "dim" }, `${day(r.by.time)} · ${r.by.author} · ${r.by.oid.slice(0, 8)}`), r.of ? h("span", { class: "dim" }, `undoes “${r.of.subject}” after ${ago(r.after)}`) : null))) : h("p", { class: "empty" }, "Nothing on trunk has been undone.")),
+      h("span", { class: "dim" }, `${day(r.by.time)} · ${r.by.author} · ${r.by.oid.slice(0, 8)}`), r.of ? h("span", { class: "dim" }, `undoes “${r.of.subject}” after ${ago(r.after)}`) : h("span", { class: "path" }, `restores ${r.symbols.slice(0, 4).map(names).join(", ")}${r.symbols.length > 4 ? ` and ${count(r.symbols.length - 4)} more` : ""}`)))) : h("p", { class: "empty" }, "Nothing on trunk has been undone.")),
     section("Files that change together", coupling.length ? [
       h("p", { class: "dim" }, "“Hidden” means no import or call connects them, so the link lives only in people’s heads."),
       h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Together", "Commits", "", "File", "File"].map((t, i) => h("th", { scope: "col", class: i < 2 ? "num" : "" }, t)))),

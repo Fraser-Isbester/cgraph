@@ -88,7 +88,7 @@ fn a_squash_merge_lands_the_whole_branch_and_has_a_cycle_time() {
     assert!(hot(&m, Lens::Delta).is_empty());
     let o = m.overview(86_400);
     assert_eq!((o.flow.by_content, o.flow.cycle_p50), (1, Some(2 * HOUR)));
-    assert_eq!((o.branches.active, o.branches.landed), (0, 2));
+    assert_eq!((o.branches.active, o.branches.landed), (0, 1));
 }
 
 #[test]

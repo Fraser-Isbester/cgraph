@@ -11,8 +11,15 @@ const RAMP = [
   [0.68, [0xf5, 0x84, 0x1f]], [0.88, [0xff, 0xc2, 0x4d]], [1.00, [0xff, 0xf3, 0xcf]],
 ];
 
-export function heatColor(h) {
-  const t = tone(h);
+/**
+ * One change's heat is shared among everything the commit touched, so absolute values depend
+ * on how a team commits. Colour is relative to the repository's own busiest symbols.
+ */
+let exposure = 1;
+
+export const heatColor = (h) => ramp(tone(h * exposure));
+
+export function ramp(t) {
   const i = Math.max(1, RAMP.findIndex(([at]) => at >= t));
   const [[a, from], [b, to]] = [RAMP[i - 1], RAMP[i]];
   const k = (t - a) / (b - a);
@@ -104,14 +111,14 @@ void main() {
 const EDGE_FS = `#version 300 es
 precision highp float;
 in float along; in float side; in vec4 vc;
-uniform float clock; uniform float focus; uniform float motion;
+uniform float clock; uniform float focus; uniform float motion; uniform float faint;
 out vec4 color;
 ${glslRamp}
 void main() {
   float soft = 1.0 - smoothstep(0.35, 1.0, abs(side));
   float heat = vc.x;
   vec3 tint = mix(vec3(0.36, 0.33, 0.31), ramp(heat), 0.25 + heat * 0.75);
-  float alpha = mix(0.07, 0.34, heat) * mix(1.0, 0.12, focus);
+  float alpha = mix(0.07 * faint, 0.34, heat) * mix(1.0, 0.12, focus);
   if (vc.y > 1.5) { tint = vec3(0.62, 0.64, 0.66); alpha = 0.5; }
   else if (vc.y > 0.5) { tint = vec3(1.0, 0.76, 0.42); alpha = 0.7; }
   // Sparks run from changed code towards whatever depends on it.
@@ -169,6 +176,7 @@ export class GraphView {
     this.usedBy = map.nodes.map(() => []);
     for (const [s, d] of map.edges) { this.uses[s].push(d); this.usedBy[d].push(s); }
     this.arrange(before);
+    this.peak = undefined;
     this.reheat();
   }
 
@@ -250,7 +258,7 @@ export class GraphView {
       .map((e, i) => i)
       .filter((i) => {
         const [s, d] = edges[i];
-        return this.kind[s] && this.kind[d] && this.cellOf[s] !== this.cellOf[d];
+        return this.kind[s] && this.kind[d];
       });
     // The faint background web is for texture. Past this many lines it is only fog.
     this.edgeBudget = 9000;
@@ -270,7 +278,7 @@ export class GraphView {
   }
 
   setTime(time) { this.time = time; this.reheat(); }
-  setHalfLife(days) { this.halfLife = days; this.reheat(); }
+  setHalfLife(days) { this.halfLife = days; this.peak = undefined; this.reheat(); }
   setLens(lens) { this.lens = lens; this.reheat(); }
   setShow(what, on) {
     this.show[what] = on;
@@ -281,15 +289,17 @@ export class GraphView {
 
   /** Heat of every node at `this.time`, by one pass over the events. */
   reheat() {
-    const { nodes, events } = this.map;
-    const n = nodes.length;
-    const ci = (this.ci = new Float32Array(n)), delta = (this.delta = new Float32Array(n));
-    const life = this.halfLife * 86400;
-    for (const [node, time, weight, dev] of events) {
-      if (time > this.time) break;
-      const value = (weight / 1000) * Math.pow(2, -(this.time - time) / life);
-      if (dev) delta[node] += value; else ci[node] += value;
+    const n = this.map.nodes.length;
+    const [ci, delta] = this.heatAt(this.time);
+    this.ci = ci; this.delta = delta;
+    if (this.peak === undefined) {
+      const { events, latest } = this.map, first = events.length ? events[0][1] : latest;
+      this.peak = 0;
+      for (let k = 1; k <= 16; k++) this.peak = Math.max(this.peak, this.busiest(this.heatAt(first + ((latest - first) * k) / 16)));
     }
+    // Between "always bright" and "true to the all-time peak": a quiet month reads as quieter
+    // than a busy one, and still shows where its work was.
+    exposure = 2.2 / Math.max(Math.sqrt(this.peak * this.busiest([ci, delta])), 0.01);
     if (this.lens === "ci") delta.fill(0);
     if (this.lens === "delta") ci.fill(0);
     // Cells show what is inside them.
@@ -299,6 +309,25 @@ export class GraphView {
       if (c >= 0) this.cellHeat[c] += ci[i] + delta[i];
     }
     this.dirty = true;
+  }
+
+  heatAt(when) {
+    const { nodes, events } = this.map;
+    const ci = new Float32Array(nodes.length), delta = new Float32Array(nodes.length);
+    const life = this.halfLife * 86400;
+    for (const [node, time, weight, dev] of events) {
+      if (time > when) break;
+      const value = (weight / 1000) * Math.pow(2, -(when - time) / life);
+      if (dev) delta[node] += value; else ci[node] += value;
+    }
+    return [ci, delta];
+  }
+
+  /** Heat of the tenth hottest symbol: what "hot" means here, without one outlier deciding. */
+  busiest([ci, delta]) {
+    const drawn = [];
+    ci.forEach((v, i) => { if (this.kind[i] === 2 && v + delta[i] > 0) drawn.push(v + delta[i]); });
+    return drawn.sort((a, b) => b - a)[Math.min(9, drawn.length - 1)] ?? 0;
   }
 
   /** Hottest symbols right now, for the side list. */
@@ -478,7 +507,7 @@ export class GraphView {
       }
       gl.linkProgram(p);
       const at = (name) => gl.getUniformLocation(p, name);
-      return { p, view: at("view"), size: at("size"), ratio: at("ratio"), clock: at("clock"), focus: at("focus"), motion: at("motion") };
+      return { p, view: at("view"), size: at("size"), ratio: at("ratio"), clock: at("clock"), focus: at("focus"), motion: at("motion"), faint: at("faint") };
     };
     const array = (shape, sizes) => {
       const vao = gl.createVertexArray(), base = gl.createBuffer(), data = gl.createBuffer();
@@ -528,7 +557,7 @@ export class GraphView {
       out.push(
         this.x[i], this.y[i],
         cell ? this.radius[i] : this.radius[i] * grow,
-        cell ? this.cellHeat[i] * 0.25 : this.ci[i], cell ? 0 : this.delta[i],
+        (cell ? this.cellHeat[i] * 0.12 : this.ci[i]) * exposure, cell ? 0 : this.delta[i] * exposure,
         this.exists(i) ? 1 : 0,
         cell ? 0 : this.kind[i] === 3 ? 2 : 1, this.map.nodes[i].pending ? 1 : 0, lit(i), cell ? -1 : age,
       );
@@ -541,7 +570,7 @@ export class GraphView {
     this.points.count = out.length / 10;
 
     const { edges } = this.map, rows = [];
-    const heatOf = (i) => (this.kind[i] === 1 ? 0 : tone(this.ci[i] + this.delta[i]));
+    const heatOf = (i) => (this.kind[i] === 1 ? 0 : tone((this.ci[i] + this.delta[i]) * exposure));
     let list = this.drawn;
     if (list.length > this.edgeBudget) {
       const own = (i) => focus && (this.roots.has(edges[i][0]) || this.roots.has(edges[i][1]));
@@ -553,6 +582,7 @@ export class GraphView {
       const [s, d] = edges[e];
       if (!this.exists(s) || !this.exists(d)) continue;
       const emphasis = !focus ? 0 : this.roots.has(d) ? 1 : this.roots.has(s) ? 2 : 0;
+      if (this.cellOf[s] === this.cellOf[d] && (!emphasis || this.kind[s] === 1 || this.kind[d] === 1)) continue;
       rows.push(this.x[s], this.y[s], this.x[d], this.y[d], heatOf(d), emphasis, (e * 0.618) % 1, 1);
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, this.lines.data);
@@ -591,6 +621,7 @@ export class GraphView {
     gl.uniform1f(this.edgeProgram.ratio, r * Math.min(1.1, 0.45 + scale * 0.5));
     gl.uniform1f(this.edgeProgram.clock, (now / 1000) % 1000);
     gl.uniform1f(this.edgeProgram.focus, this.near ? 1 : 0);
+    gl.uniform1f(this.edgeProgram.faint, Math.min(1, Math.max(0.3, 2500 / this.lines.count)));
     gl.uniform1f(this.edgeProgram.motion, this.reduced ? 0 : 1);
     gl.bindVertexArray(this.lines.vao);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 30, this.lines.count);
@@ -642,6 +673,20 @@ export class GraphView {
         put(nodes[i].name, this.x[i], this.y[i], { font: `600 13px ${mono}`, color: "#fff", dy: below, force: true });
       }
     }
+    // Repositories, when there are several.
+    const fused = nodes.filter((n) => n.kind === "repo").length > 1;
+    if (fused && scale < 1.1 && !this.near) {
+      const repos = new Map();
+      for (const i of this.cells) {
+        let p = i;
+        while (nodes[p].parent != null) p = nodes[p].parent;
+        if (nodes[p].kind !== "repo" || !this.exists(i)) continue;
+        const g = repos.get(p) ?? [0, 0, 0], m = this.radius[i] ** 2;
+        g[0] += this.x[i] * m; g[1] += this.y[i] * m; g[2] += m;
+        repos.set(p, g);
+      }
+      for (const [p, g] of repos) put(nodes[p].name, g[0] / g[2], g[1] / g[2], { font: `700 22px system-ui, sans-serif`, color: "#fff" });
+    }
     // Directories, when far enough out for them to be the unit of interest.
     if (scale < 1.1 && !this.near) {
       const groups = new Map();
@@ -655,13 +700,14 @@ export class GraphView {
         groups.set(p, g);
       }
       for (const [p, g] of [...groups].sort((a, b) => b[1][2] - a[1][2]).slice(0, 40)) {
+        if (fused && nodes[p].kind === "repo") continue;
         const path = nodes[p].kind === "repo" ? nodes[p].name : nodes[p].id.split(":").slice(1).join(":") + "/";
         put(path, g[0] / g[2], g[3], { font: `600 12px system-ui, sans-serif`, color: "#d9cfc4", dy: -10 });
       }
     }
     const hot = this.hottest(this.near ? 0 : 14);
     if (scale > 0.45) for (const h of hot) {
-      if (this.kind[h.i] === 2) put(h.node.name, this.x[h.i], this.y[h.i], { font: `11px ${mono}`, color: heatColor(Math.max(h.heat, 0.7)), dy: -(this.radius[h.i] * scale + 9) });
+      if (this.kind[h.i] === 2) put(h.node.name, this.x[h.i], this.y[h.i], { font: `11px ${mono}`, color: ramp(Math.max(tone(h.heat * exposure), 0.55)), dy: -(this.radius[h.i] * scale + 9) });
     }
     if (scale > 0.7) for (const i of [...this.cells].sort((a, b) => this.radius[b] - this.radius[a])) {
       if (visible(i)) put(nodes[i].name, this.x[i], this.y[i], { font: `11px system-ui, sans-serif`, color: "#a89c90", dy: this.radius[i] * scale + 9 });

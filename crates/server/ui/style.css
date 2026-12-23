@@ -150,7 +150,7 @@ th .tag { margin-left: 8px; }
   main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 58fr) minmax(0, 42fr); }
   #page { grid-row: 1 / -1; padding-top: 22px; }
   #panel { border-left: 0; border-top: 1px solid var(--line); }
-  #time output, #legend { display: none; }
+  #time output, #legend, #controls label:has(input), #controls button.plain { display: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .rank a, button { transition: background .12s, border-color .12s; }
