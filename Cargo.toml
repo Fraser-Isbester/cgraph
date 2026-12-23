@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -12,11 +12,11 @@ homepage = "https://fraser-isbester.github.io/cgraph"
 authors = ["Fraser Isbester"]
 
 [workspace.dependencies]
-cgraph-core = { path = "crates/core", version = "0.1.0" }
-cgraph-lang = { path = "crates/lang", version = "0.1.0" }
-cgraph-store = { path = "crates/store", version = "0.1.0" }
-cgraph-engine = { path = "crates/engine", version = "0.1.0" }
-cgraph-server = { path = "crates/server", version = "0.1.0" }
+cgraph-core = { path = "crates/core", version = "1.0.0" }
+cgraph-lang = { path = "crates/lang", version = "1.0.0" }
+cgraph-store = { path = "crates/store", version = "1.0.0" }
+cgraph-engine = { path = "crates/engine", version = "1.0.0" }
+cgraph-server = { path = "crates/server", version = "1.0.0" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

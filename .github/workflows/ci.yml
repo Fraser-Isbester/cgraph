@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1" # Weekly: longer fuzzing, and advisories published since.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo doc --locked --workspace --no-deps --all-features
+        env: { RUSTDOCFLAGS: -D warnings }
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked --workspace
+
+  features:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_HOST_AUTH_METHOD: trust, POSTGRES_DB: cgraph }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Headless build has no server in it
+        run: |
+          cargo build --locked -p cgraph --no-default-features
+          test -z "$(cargo tree --locked -p cgraph --no-default-features -e normal -i axum 2>/dev/null)"
+      - name: Postgres keeps the same contract as SQLite
+        run: cargo test --locked -p cgraph-store --features postgres
+        env: { CGRAPH_TEST_POSTGRES: "postgres://postgres@127.0.0.1:5432/cgraph" }
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --locked --workspace --all-features
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-0.22.3
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-deny@0.22.3
+        env: { RUSTFLAGS: "" }
+      - run: cargo deny --all-features check
+
+  # Proofs, not tests: these hold for every input the harness can express.
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.69.0
+      - run: |
+          command -v cargo-kani || cargo install --locked kani-verifier@0.69.0
+          cargo kani setup
+        env: { RUSTFLAGS: "" }
+      - run: cargo kani -p cgraph-core
+        env: { RUSTFLAGS: "" }
+
+  # Random histories, indexed step by step, must equal the same histories indexed at once.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked --release -p cgraph-engine --test differential
+        env:
+          CGRAPH_FUZZ_CASES: ${{ github.event_name == 'pull_request' && '1500' || '10000' }}
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - run: cargo build --locked -p cgraph
+      - working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          node smoke.mjs ../target/debug/cgraph shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: screenshots, path: e2e/shots, if-no-files-found: ignore }
+
+  # cgraph on its own history: the index must verify, and headless mode must stay useful.
+  self:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - run: |
+          cargo build --locked --release -p cgraph --no-default-features
+          target/release/cgraph index --verify
+          target/release/cgraph status | tee -a "$GITHUB_STEP_SUMMARY"

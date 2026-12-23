@@ -1,0 +1,19 @@
+# Changelog
+
+Versions follow [semantic versioning](https://semver.org). The command line, the JSON it
+prints, the MCP tools and the HTTP API are the public interface. The index format is not:
+a newer cgraph rebuilds an older index from git.
+
+## 1.0.0
+
+First release.
+
+- Structural index of Python, Go and Rust, from git objects alone, updated incrementally.
+- Activity as heat: trunk, unlanded, and risk weighted by what depends on the code.
+- Reverts, squash merges, moves and renames recognised by content.
+- Contention between branches, on the same symbol and across a dependency.
+- Several repositories fused into one graph, with edges between them.
+- Web interface with a live map, time travel, hot list, branches and flow; static export.
+- MCP server so that agents can ask the same questions.
+- SQLite by default, Postgres as an option, both held to one contract.
+- `cgraph verify`, which rebuilds the index from scratch and compares.
