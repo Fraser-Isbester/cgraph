@@ -464,8 +464,8 @@ impl<'t> Builder<'t> {
         let mut order: Vec<usize> = Vec::with_capacity(self.decls.len());
         let mut waiting: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut placed = vec![false; self.decls.len()];
-        for i in 0..self.decls.len() {
-            let parent = self.decls[i].parent as usize;
+        for (i, d) in self.decls.iter().enumerate() {
+            let parent = d.parent as usize;
             if i != 0 && !placed[parent] {
                 waiting.entry(parent).or_default().push(i);
                 continue;
