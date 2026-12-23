@@ -234,8 +234,10 @@ struct Linker {
     /// `(repo, path, inline module)` to namespace.
     module_of: HashMap<(String, String, String), ModIx>,
     python: HashMap<String, Vec<ModIx>>,
-    /// Import path to package. Vendored packages are keyed under their repository.
-    go: HashMap<(Option<String>, String), ModIx>,
+    /// `(repo, import path)` to package, for a repository's own and vendored packages.
+    go: HashMap<(String, String), ModIx>,
+    /// The same for everybody, or `None` once a second repository claims the path.
+    go_shared: HashMap<String, Option<ModIx>>,
     rust: HashMap<(usize, String), ModIx>,
     crates: HashMap<String, Vec<(String, usize)>>,
     /// `(type node, member)`.
@@ -576,7 +578,7 @@ impl Linker {
                         .flatten()
                 });
                 if let Some(path) = vendored {
-                    self.go.insert((Some(f.repo.clone()), path.to_string()), ix);
+                    self.go.insert((f.repo.clone(), path.to_string()), ix);
                 } else {
                     let owner = mods
                         .iter()
@@ -592,7 +594,11 @@ impl Linker {
                         } else {
                             format!("{name}/{rest}")
                         };
-                        self.go.entry((None, path)).or_insert(ix);
+                        self.go_shared
+                            .entry(path.clone())
+                            .and_modify(|claimed| *claimed = None)
+                            .or_insert(Some(ix));
+                        self.go.entry((f.repo.clone(), path)).or_insert(ix);
                     }
                 }
                 ix
@@ -974,12 +980,10 @@ impl Linker {
         let module = &self.modules[m];
         match module.language? {
             Language::Go => {
-                let vendored = (Some(module.repo.clone()), import.path.clone());
-                let package = self
-                    .go
-                    .get(&vendored)
-                    .or_else(|| self.go.get(&(None, import.path.clone())))
-                    .copied()?;
+                let package = match self.go.get(&(module.repo.clone(), import.path.clone())) {
+                    Some(&own) => own,
+                    None => (*self.go_shared.get(&import.path)?)?,
+                };
                 self.lookup(package, rest, hops + 1)
             }
             Language::Python => {

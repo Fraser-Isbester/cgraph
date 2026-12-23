@@ -86,7 +86,7 @@ fn default_trunk(repo: &Repository) -> Result<(String, Option<Oid>)> {
     // The remote's own answer. `origin` first, then others in name order.
     let mut remotes: Vec<String> = repo
         .remotes()
-        .map(|r| r.iter().flatten().flatten().map(str::to_string).collect())
+        .map(|r| r.iter().flatten().map(str::to_string).collect())
         .unwrap_or_default();
     remotes.sort_by_key(|r| (r != "origin", r.clone()));
     for remote in remotes {

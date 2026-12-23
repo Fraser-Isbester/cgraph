@@ -379,8 +379,9 @@ export class GraphView {
     const inside = [...this.roots].filter((r) => this.kind[r]);
     if (!inside.length) return;
     this.touchedCamera = true;
-    const pad = inside.length === 1 ? 90 : 40;
-    this.frameOn(inside, pad, 3.2);
+    // Take in what it is directly connected to, unless that is half the map.
+    const linked = [...this.near].filter(([n, d]) => (d === 1 || d === 9) && this.kind[n]).map(([n]) => n);
+    this.frameOn(linked.length <= 60 ? [...inside, ...linked] : inside, 70, 3.2);
   }
 
   fit(animate = true) { this.frameOn(this.cells, 30, 2.5, animate); }

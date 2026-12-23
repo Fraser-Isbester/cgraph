@@ -15,7 +15,7 @@ cgraph-lang.workspace = true
 cgraph-store.workspace = true
 # No default features: without its https and ssh transports, libgit2 cannot open a network
 # connection.
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 rayon = "1.12"
 serde.workspace = true
 

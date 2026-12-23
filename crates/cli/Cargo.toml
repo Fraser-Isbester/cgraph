@@ -29,7 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 tempfile = "3"
 
 [lints]

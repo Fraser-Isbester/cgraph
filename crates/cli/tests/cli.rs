@@ -14,7 +14,8 @@ impl Repo {
     fn new() -> Repo {
         let dir = tempfile::tempdir().unwrap();
         let mut o = git2::RepositoryInitOptions::new();
-        let repo = git2::Repository::init_opts(dir.path(), o.initial_head("trunk")).unwrap();
+        let repo =
+            git2::Repository::init_opts(dir.path(), o.initial_head("trunk").unwrap()).unwrap();
         Repo { dir, repo }
     }
 

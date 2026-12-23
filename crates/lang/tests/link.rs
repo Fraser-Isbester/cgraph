@@ -216,6 +216,24 @@ impl EdgeProvider for FakeScip {
 }
 
 #[test]
+fn a_module_claimed_by_two_repositories_is_nobodys() {
+    let lib = "package lib\n\nfunc Do() {}\n";
+    let user = "package app\n\nimport \"example.com/lib\"\n\nfunc Run() { lib.Do() }\n";
+    let own = "package cmd\n\nimport \"example.com/lib\"\n\nfunc Main() { lib.Do() }\n";
+    let g = graph(&[
+        ("fork:go.mod", "module example.com/lib\n"),
+        ("fork:lib.go", lib),
+        ("fork:cmd/main.go", own),
+        ("lib:go.mod", "module example.com/lib\n"),
+        ("lib:lib.go", lib),
+        ("app:go.mod", "module example.com/app\n\nrequire example.com/lib v1.0.0\n"),
+        ("app:run.go", user),
+    ]);
+    has(&g, &["fork:cmd/main.go::Main -calls> fork:lib.go::Do"]);
+    has(&g, &["app:run.go::Run -calls> ext/go:example.com/lib"]);
+}
+
+#[test]
 fn an_index_provider_only_strengthens_the_graph() {
     let tree = [("r:m.py", "class A:\n  def go_far(self): pass\n\ndef t(v):\n  v.go_far()\n")];
     let (files, projects) = sources(&tree);
