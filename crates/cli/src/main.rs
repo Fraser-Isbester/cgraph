@@ -135,7 +135,10 @@ fn run(cli: Cli) -> Result<bool> {
                     .with_context(|| format!("indexing {}", p.display()))
             })
             .collect::<Result<_>>()?;
-        out.reports(&reports, &target.store)?;
+        // One JSON document per run: the checks are the more telling of the two.
+        if !(cli.json && verify) {
+            out.reports(&reports, &target.store)?;
+        }
         return if verify { checks(store.as_mut(), true, &out) } else { Ok(true) };
     }
 

@@ -1,7 +1,11 @@
 //! cgraph for coding agents: the Model Context Protocol over stdio.
 //!
-//! The protocol is JSON-RPC, one message per line. The part cgraph needs (initialise, list
+//! The protocol is JSON-RPC, one message per line. The part cgraph needs (say hello, list
 //! tools, call a tool) is small enough to write out here rather than take a dependency for.
+//!
+//! There are two eras of MCP and this speaks both. From 2026-07-28 every request states its
+//! own version and there is no session. Before that a client opens with `initialize`, and
+//! everything after it in the process follows the version agreed there.
 //!
 //! Tools answer questions an agent has before and after editing, and say in their
 //! descriptions when each is worth calling. Answers are compact text: an agent pays for
@@ -9,15 +13,28 @@
 
 use crate::Target;
 use anyhow::{Context, Result, bail};
-use cgraph_core::graph::Direction;
+use cgraph_core::graph::{Direction, EdgeKind, NodeKind};
 use cgraph_engine::model::Model;
 use cgraph_engine::views::{DEFAULT_HALF_LIFE, HotQuery, Lens, Level};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
-/// Newest first. A client asking for one of these gets it; any other gets the newest.
-const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Versions in which each request stands alone.
+const MODERN: &str = "2026-07-28";
+/// Versions that begin with `initialize`, newest first. A client asking for one of these
+/// gets it; any other gets the newest.
+const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+
+const INVALID_PARAMS: i32 = -32602;
+const UNSUPPORTED_VERSION: i32 = -32022;
+
+/// The tool list only changes with the binary.
+const LIST_TTL_MS: u64 = 3_600_000;
 
 const INSTRUCTIONS: &str = "cgraph knows this codebase's structure and its git history at \
 the level of functions and types. Call `orient` first in an unfamiliar repository, `impact` \
@@ -26,7 +43,7 @@ is already changing it. Symbols are named `repo:path::Name`; the end of an id is
 it is unambiguous.";
 
 pub fn run(target: &Target, frozen: bool) -> Result<()> {
-    let mut server = Server { target, frozen, cached: None };
+    let mut server = Server { target, frozen, legacy: false, cached: None };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -44,6 +61,8 @@ pub fn run(target: &Target, frozen: bool) -> Result<()> {
 struct Server<'a> {
     target: &'a Target,
     frozen: bool,
+    /// The client opened with `initialize`.
+    legacy: bool,
     cached: Option<(i64, Model)>,
 }
 
@@ -61,24 +80,62 @@ impl Server<'_> {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return Some(error(id, -32600, "not a request"));
         };
+        if !(id.is_string() || id.is_number()) {
+            return Some(error(Value::Null, -32600, "a request id must be a string or number"));
+        }
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let result = match method {
-            "initialize" => {
+        let meta = params.get("_meta");
+        let version = meta.and_then(|m| m.get(VERSION_KEY));
+        let modern = version.is_some();
+        if let Some(version) = version {
+            if version != MODERN {
+                let mut e = error(id, UNSUPPORTED_VERSION, "Unsupported protocol version");
+                let supported: Vec<&str> = [MODERN].into_iter().chain(LEGACY).collect();
+                e["error"]["data"] = json!({ "supported": supported, "requested": version });
+                return Some(e);
+            }
+            if !meta.is_some_and(|m| m.get(CAPABILITIES_KEY).is_some_and(Value::is_object)) {
+                let message = format!("_meta must include {CAPABILITIES_KEY}");
+                return Some(error(id, INVALID_PARAMS, &message));
+            }
+        } else if method == "initialize" {
+            self.legacy = true;
+        } else if !self.legacy && method != "ping" {
+            let message = format!("_meta must include {VERSION_KEY}, or call initialize first");
+            return Some(error(id, INVALID_PARAMS, &message));
+        }
+
+        let who = json!({ "name": "cgraph", "version": env!("CARGO_PKG_VERSION") });
+        let mut cacheable = false;
+        let mut result = match method {
+            "initialize" if !modern => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str);
-                let version = asked.filter(|v| PROTOCOLS.contains(v)).unwrap_or(PROTOCOLS[0]);
+                let version = asked.filter(|v| LEGACY.contains(v)).unwrap_or(LEGACY[0]);
                 json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "cgraph", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": who,
                     "instructions": INSTRUCTIONS,
                 })
             }
-            "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools() }),
+            "ping" if !modern => json!({}),
+            "server/discover" if modern => {
+                cacheable = true;
+                let supported: Vec<&str> = [MODERN].into_iter().chain(LEGACY).collect();
+                json!({
+                    "supportedVersions": supported,
+                    "capabilities": { "tools": {} },
+                    "instructions": INSTRUCTIONS,
+                })
+            }
+            "tools/list" => {
+                cacheable = true;
+                json!({ "tools": tools() })
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
                 if !tools().iter().any(|t| t["name"] == name) {
-                    return Some(error(id, -32602, &format!("no tool called {name:?}")));
+                    return Some(error(id, INVALID_PARAMS, &format!("no tool called {name:?}")));
                 }
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 // A failed lookup is something the agent can act on, so it goes back as a
@@ -91,6 +148,14 @@ impl Server<'_> {
             }
             _ => return Some(error(id, -32601, &format!("unknown method {method:?}"))),
         };
+        if modern {
+            result["resultType"] = json!("complete");
+            result["_meta"] = json!({ SERVER_KEY: who });
+            if cacheable {
+                result["ttlMs"] = json!(LIST_TTL_MS);
+                result["cacheScope"] = json!("public");
+            }
+        }
         Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
@@ -241,9 +306,7 @@ fn orient(m: &Model) -> Result<String> {
         .edges
         .iter()
         .filter(|(s, _, k, _)| {
-            *k == cgraph_core::graph::EdgeKind::DependsOn && m.graph.node(*s).parent.is_none()
-                || *k == cgraph_core::graph::EdgeKind::DependsOn
-                    && m.graph.node(*s).kind != cgraph_core::graph::NodeKind::External
+            *k == EdgeKind::DependsOn && m.graph.node(*s).kind != NodeKind::External
         })
         .map(|(_, d, _, _)| m.graph.node(d).name.as_str())
         .collect();

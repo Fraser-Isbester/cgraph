@@ -1,0 +1,684 @@
+// The map: files as cells, symbols as points inside them, heat as light.
+//
+// WebGL draws cells, points and edges. A 2D canvas on top draws text. All heat is computed
+// here from raw events, so moving through time or changing the half-life is immediate.
+
+/** Same curve in the shader (`tone`) and for text and legends (`heatColor`). */
+export const tone = (h) => 1 - Math.exp(-0.85 * h);
+
+const RAMP = [
+  [0.00, [0x4a, 0x43, 0x3d]], [0.18, [0x7a, 0x3b, 0x22]], [0.42, [0xc2, 0x4c, 0x16]],
+  [0.68, [0xf5, 0x84, 0x1f]], [0.88, [0xff, 0xc2, 0x4d]], [1.00, [0xff, 0xf3, 0xcf]],
+];
+
+export function heatColor(h) {
+  const t = tone(h);
+  const i = Math.max(1, RAMP.findIndex(([at]) => at >= t));
+  const [[a, from], [b, to]] = [RAMP[i - 1], RAMP[i]];
+  const k = (t - a) / (b - a);
+  return `rgb(${from.map((c, j) => Math.round(c + (to[j] - c) * k)).join(" ")})`;
+}
+
+const glslRamp = `
+vec3 ramp(float t) {
+  ${RAMP.map(([at, c], i) => `const vec3 c${i} = vec3(${c.map((v) => (v / 255).toFixed(4)).join(", ")});`).join("\n  ")}
+  vec3 color = c0;
+  ${RAMP.slice(1).map(([at], i) => `color = mix(color, c${i + 1}, clamp((t - ${RAMP[i][0].toFixed(2)}) / ${(at - RAMP[i][0]).toFixed(2)}, 0.0, 1.0));`).join("\n  ")}
+  return color;
+}`;
+
+const POINT_VS = `#version 300 es
+layout(location=0) in vec2 corner;
+layout(location=1) in vec2 center;
+layout(location=2) in vec4 a;      // radius, ci, delta, visibility
+layout(location=3) in vec4 b;      // kind, pending, emphasis, pulse age (s, <0 none)
+uniform vec4 view;                 // offset, scale
+uniform vec2 size;
+out vec2 at; out vec4 va; out vec4 vb; out float px;
+void main() {
+  float heat = 1.0 - exp(-0.85 * (a.y + a.z));
+  float reach = b.x < 0.5 ? 1.0 : 3.0 + heat * 6.0;
+  if (b.w >= 0.0) reach = max(reach, 14.0);
+  px = max(a.x * view.z, b.x < 0.5 ? 0.0 : 1.1);
+  at = corner * reach;
+  vec2 screen = center * view.z + view.xy + corner * reach * px;
+  gl_Position = vec4(screen / size * 2.0 - 1.0, 0.0, 1.0);
+  gl_Position.y *= -1.0;
+  va = a; vb = b;
+}`;
+
+const POINT_FS = `#version 300 es
+precision highp float;
+in vec2 at; in vec4 va; in vec4 vb; in float px;
+out vec4 color;
+${glslRamp}
+void main() {
+  float d = length(at), edge = 1.2 / max(px, 0.5);
+  float total = va.y + va.z, heat = 1.0 - exp(-0.85 * total);
+  float seen = va.w * mix(0.13, 1.0, vb.z);
+  if (vb.x < 0.5) {                                 // file cell
+    float inside = 1.0 - smoothstep(1.0 - edge, 1.0, d);
+    float rim = inside * smoothstep(1.0 - 2.2 * edge, 1.0 - edge, d);
+    vec3 warm = mix(vec3(0.17, 0.155, 0.14), ramp(heat), heat * 0.5);
+    float fill = 0.42 + 0.18 * heat;
+    color = vec4(warm * (0.38 * inside * fill + rim * 0.75), inside * fill) * seen;
+    return;
+  }
+  float core = 1.0 - smoothstep(1.0 - edge, 1.0 + edge * 0.5, d);
+  vec3 tint = ramp(1.0 - exp(-0.85 * va.y));
+  if (vb.x > 1.5) tint = vec3(0.42, 0.45, 0.47);     // external package
+  if (vb.y > 0.5) core *= smoothstep(0.45 - edge, 0.45, d); // only on a branch: hollow
+  if (vb.y > 0.5) tint = vec3(0.20, 0.55, 0.93);
+  color = vec4(tint * core, core);
+  color.rgb += tint * exp(-1.1 * max(d - 0.6, 0.0)) * heat * 0.42 * (1.0 - core);
+  if (va.z > 0.004) {                               // unlanded work: a blue ring
+    float w = max(0.28, edge * 1.4), r = 1.75;
+    float ring = smoothstep(w, w * 0.4, abs(d - r)) * min(1.0, 0.45 + va.z);
+    color = mix(color, vec4(0.20, 0.55, 0.93, 1.0), ring);
+  }
+  if (vb.w >= 0.0) {                                // just committed: a ripple
+    float k = vb.w / 2.4, r = 1.0 + 12.0 * k;
+    color.rgb += vec3(1.0, 0.95, 0.8) * smoothstep(0.9, 0.0, abs(d - r)) * (1.0 - k);
+  }
+  color *= seen;
+}`;
+
+const EDGE_VS = `#version 300 es
+layout(location=0) in vec2 strip;  // along 0..1, side -1..1
+layout(location=1) in vec4 ends;
+layout(location=2) in vec4 c;      // heat, emphasis (0 faint, 1 uses it, 2 it uses), phase, visibility
+uniform vec4 view; uniform vec2 size; uniform float ratio;
+out float along; out float side; out vec4 vc;
+void main() {
+  vec2 p = ends.xy * view.z + view.xy, q = ends.zw * view.z + view.xy, d = q - p;
+  vec2 bend = (p + q) * 0.5 + vec2(-d.y, d.x) * 0.14;
+  float t = strip.x, s = 1.0 - t;
+  vec2 at = s * s * p + 2.0 * s * t * bend + t * t * q;
+  vec2 tangent = normalize(2.0 * s * (bend - p) + 2.0 * t * (q - bend) + 1e-5);
+  at += vec2(-tangent.y, tangent.x) * strip.y * ratio * (c.y > 0.5 ? 1.5 : 1.0);
+  gl_Position = vec4(at / size * 2.0 - 1.0, 0.0, 1.0);
+  gl_Position.y *= -1.0;
+  along = t; side = strip.y; vc = c;
+}`;
+
+const EDGE_FS = `#version 300 es
+precision highp float;
+in float along; in float side; in vec4 vc;
+uniform float clock; uniform float focus; uniform float motion;
+out vec4 color;
+${glslRamp}
+void main() {
+  float soft = 1.0 - smoothstep(0.35, 1.0, abs(side));
+  float heat = vc.x;
+  vec3 tint = mix(vec3(0.36, 0.33, 0.31), ramp(heat), 0.25 + heat * 0.75);
+  float alpha = mix(0.07, 0.34, heat) * mix(1.0, 0.12, focus);
+  if (vc.y > 1.5) { tint = vec3(0.62, 0.64, 0.66); alpha = 0.5; }
+  else if (vc.y > 0.5) { tint = vec3(1.0, 0.76, 0.42); alpha = 0.7; }
+  // Sparks run from changed code towards whatever depends on it.
+  float show = max(heat - 0.3, vc.y > 0.5 && vc.y < 1.5 ? 0.6 : 0.0) * motion * (vc.y > 0.5 ? 1.0 : 1.0 - focus);
+  float s = fract((1.0 - along) - clock * 0.16 - vc.z);
+  float spark = smoothstep(0.93, 1.0, s) * show;
+  color = vec4(tint * alpha + ramp(0.85) * spark, alpha) * soft * vc.w;
+}`;
+
+const SPACING = 8.5;
+const PULSE_SECONDS = 2.4;
+
+export class GraphView {
+  constructor(gl, labels, { onSelect, onHover }) {
+    this.glCanvas = gl;
+    this.labelCanvas = labels;
+    this.onSelect = onSelect;
+    this.onHover = onHover;
+    this.camera = { x: 0, y: 0, scale: 1 };
+    this.target = null;
+    this.halfLife = 14;
+    this.lens = "dev";
+    this.show = { external: false, other: false };
+    this.selected = -1;
+    this.hovered = -1;
+    this.pulses = new Map();
+    this.reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.jobs = 0;
+    const context = gl.getContext("webgl2", { antialias: false, premultipliedAlpha: true, alpha: false });
+    if (!context) throw new Error("WebGL 2 is not available in this browser");
+    this.gl = context;
+    this.text = labels.getContext("2d");
+    this.setup();
+    this.listen();
+    new ResizeObserver(() => this.resize()).observe(gl.parentElement);
+    this.resize();
+    this.frame = this.frame.bind(this);
+    requestAnimationFrame(this.frame);
+  }
+
+  // ---- data ----
+
+  setMap(map) {
+    const before = new Map();
+    if (this.map) this.map.nodes.forEach((n, i) => before.set(n.id, [this.x[i], this.y[i]]));
+    const keep = this.selected >= 0 ? this.map.nodes[this.selected].id : null;
+    this.map = map;
+    this.index = new Map(map.nodes.map((n, i) => [n.id, i]));
+    this.children = map.nodes.map(() => []);
+    map.nodes.forEach((n, i) => { if (n.parent != null) this.children[n.parent].push(i); });
+    this.selected = keep ? this.index.get(keep) ?? -1 : -1;
+    this.hovered = -1;
+    this.time ??= map.latest;
+    this.uses = map.nodes.map(() => []);
+    this.usedBy = map.nodes.map(() => []);
+    for (const [s, d] of map.edges) { this.uses[s].push(d); this.usedBy[d].push(s); }
+    this.arrange(before);
+    this.reheat();
+  }
+
+  /** Decide what is shown, group symbols into cells, and start the layout. */
+  arrange(before = new Map()) {
+    const { nodes, edges } = this.map;
+    const n = nodes.length;
+    this.x = new Float32Array(n); this.y = new Float32Array(n);
+    this.radius = new Float32Array(n);
+    this.kind = new Uint8Array(n); // 0 not drawn, 1 cell, 2 point, 3 external
+    this.cellOf = new Int32Array(n).fill(-1);
+    this.cells = [];
+    this.offsets = new Float32Array(n * 2);
+    nodes.forEach((node, i) => {
+      const external = node.kind === "external";
+      const isFile = node.kind === "file";
+      if (!(external || isFile)) return;
+      if (external ? !this.show.external || !this.usedBy[i].length : node.muted && !this.show.other) return;
+      const inside = [];
+      const visit = (at) => this.children[at].forEach((c) => { inside.push(c); visit(c); });
+      visit(i);
+      inside.sort((a, b) => nodes[b].tokens - nodes[a].tokens || a - b);
+      inside.forEach((s, k) => {
+        const r = SPACING * Math.sqrt(k + 0.4), angle = k * 2.399963;
+        this.offsets[2 * s] = r * Math.cos(angle);
+        this.offsets[2 * s + 1] = r * Math.sin(angle);
+        this.radius[s] = Math.min(4.6, 1.5 + Math.sqrt(nodes[s].tokens) / 7);
+        this.kind[s] = 2;
+        this.cellOf[s] = i;
+      });
+      this.kind[i] = external ? 3 : 1;
+      this.radius[i] = external ? 3.5 : SPACING * Math.sqrt(inside.length + 0.8) + 4;
+      this.cellOf[i] = i;
+      this.cells.push(i);
+    });
+
+    const slot = new Map(this.cells.map((c, k) => [c, k]));
+    const weights = new Map();
+    for (const [s, d] of edges) {
+      const a = slot.get(this.cellOf[s]), b = slot.get(this.cellOf[d]);
+      if (a === undefined || b === undefined || a === b) continue;
+      const key = a < b ? a * 1e6 + b : b * 1e6 + a;
+      weights.set(key, (weights.get(key) ?? 0) + 1);
+    }
+    const links = [...weights].map(([k, w]) => [Math.floor(k / 1e6), k % 1e6, w]);
+    const chain = this.cells.map((c) => {
+      const up = [];
+      for (let p = nodes[c].parent; p != null && up.length < 4; p = nodes[p].parent) up.push(p);
+      return up;
+    });
+    // Path order along a Hilbert curve: neighbours in the tree start as neighbours here.
+    const side = 1 << Math.ceil(Math.log2(Math.max(2, Math.sqrt(this.cells.length))));
+    const px = new Float32Array(this.cells.length), py = new Float32Array(this.cells.length);
+    let known = 0;
+    this.cells.forEach((c, k) => {
+      const old = before.get(nodes[c].id);
+      if (old) { [px[k], py[k]] = old; known++; return; }
+      const [hx, hy] = hilbert(side, Math.floor((k * side * side) / this.cells.length));
+      px[k] = (hx - side / 2) * 60; py[k] = (hy - side / 2) * 60;
+    });
+    const settled = known > this.cells.length * 0.6;
+    this.place(px, py);
+    if (!settled) this.fit(false);
+    const id = ++this.jobs;
+    this.worker?.terminate();
+    this.worker = new Worker(new URL("layout.js", import.meta.url));
+    this.touchedCamera = settled;
+    this.worker.onmessage = ({ data }) => {
+      if (data.id !== id) return;
+      this.place(data.x, data.y);
+      if (!this.touchedCamera) this.fit(false);
+      this.settled = data.done;
+    };
+    const radius = Float32Array.from(this.cells, (c) => this.radius[c]);
+    this.settled = false;
+    this.worker.postMessage({ id, radius, chain, links, x: px, y: py, settled });
+
+    this.drawn = this.map.edges
+      .map((e, i) => i)
+      .filter((i) => {
+        const [s, d] = edges[i];
+        return this.kind[s] && this.kind[d] && this.cellOf[s] !== this.cellOf[d];
+      });
+    // The faint background web is for texture. Past this many lines it is only fog.
+    this.edgeBudget = 9000;
+    this.dirty = true;
+  }
+
+  place(px, py) {
+    this.cells.forEach((c, k) => { this.x[c] = px[k]; this.y[c] = py[k]; });
+    for (let i = 0; i < this.kind.length; i++) {
+      if (this.kind[i] === 2) {
+        const c = this.cellOf[i];
+        this.x[i] = this.x[c] + this.offsets[2 * i];
+        this.y[i] = this.y[c] + this.offsets[2 * i + 1];
+      }
+    }
+    this.dirty = true;
+  }
+
+  setTime(time) { this.time = time; this.reheat(); }
+  setHalfLife(days) { this.halfLife = days; this.reheat(); }
+  setLens(lens) { this.lens = lens; this.reheat(); }
+  setShow(what, on) {
+    this.show[what] = on;
+    const before = new Map(this.cells.map((c) => [this.map.nodes[c].id, [this.x[c], this.y[c]]]));
+    this.arrange(before);
+    this.reheat();
+  }
+
+  /** Heat of every node at `this.time`, by one pass over the events. */
+  reheat() {
+    const { nodes, events } = this.map;
+    const n = nodes.length;
+    const ci = (this.ci = new Float32Array(n)), delta = (this.delta = new Float32Array(n));
+    const life = this.halfLife * 86400;
+    for (const [node, time, weight, dev] of events) {
+      if (time > this.time) break;
+      const value = (weight / 1000) * Math.pow(2, -(this.time - time) / life);
+      if (dev) delta[node] += value; else ci[node] += value;
+    }
+    if (this.lens === "ci") delta.fill(0);
+    if (this.lens === "delta") ci.fill(0);
+    // Cells show what is inside them.
+    this.cellHeat = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const c = this.cellOf[i];
+      if (c >= 0) this.cellHeat[c] += ci[i] + delta[i];
+    }
+    this.dirty = true;
+  }
+
+  /** Hottest symbols right now, for the side list. */
+  hottest(count) {
+    return this.map.nodes
+      .map((node, i) => ({ node, i, heat: this.ci[i] + this.delta[i], ci: this.ci[i], delta: this.delta[i] }))
+      .filter((r) => this.kind[r.i] && r.heat > 0.01 && !r.node.muted)
+      .sort((a, b) => b.heat - a.heat || a.i - b.i)
+      .slice(0, count);
+  }
+
+  pulse(ids) {
+    const now = performance.now();
+    for (const id of ids) {
+      const i = this.index.get(id);
+      if (i !== undefined) this.pulses.set(i, now);
+    }
+    this.dirty = true;
+  }
+
+  // ---- selection and camera ----
+
+  select(id, { move = true } = {}) {
+    const i = id == null ? -1 : this.index.get(id) ?? -1;
+    this.selected = i;
+    this.near = null;
+    if (i >= 0) {
+      // Everything a change here could reach, by distance, plus what this itself uses.
+      const roots = [i];
+      const down = (at) => this.children[at].forEach((c) => { roots.push(c); down(c); });
+      down(i);
+      this.near = new Map(roots.map((r) => [r, 0]));
+      let edge = roots;
+      for (let depth = 1; depth <= 3 && edge.length; depth++) {
+        const next = [];
+        for (const at of edge) for (const u of this.usedBy[at]) {
+          if (!this.near.has(u)) { this.near.set(u, depth); next.push(u); }
+        }
+        edge = next;
+      }
+      this.roots = new Set(roots);
+      for (const r of roots) for (const u of this.uses[r]) if (!this.near.has(u)) this.near.set(u, 9);
+      if (move) this.lookAt(i);
+    }
+    this.dirty = true;
+  }
+
+  lookAt(i) {
+    const inside = [...this.roots].filter((r) => this.kind[r]);
+    if (!inside.length) return;
+    this.touchedCamera = true;
+    const pad = inside.length === 1 ? 90 : 40;
+    this.frameOn(inside, pad, 3.2);
+  }
+
+  fit(animate = true) { this.frameOn(this.cells, 30, 2.5, animate); }
+
+  frameOn(list, pad, most, animate = true) {
+    if (!list.length) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const i of list) {
+      const r = this.radius[i];
+      x0 = Math.min(x0, this.x[i] - r); x1 = Math.max(x1, this.x[i] + r);
+      y0 = Math.min(y0, this.y[i] - r); y1 = Math.max(y1, this.y[i] + r);
+    }
+    const inset = this.inset ?? { left: 0, right: 0, top: 0, bottom: 0 };
+    const w = this.width - inset.left - inset.right, h = this.height - inset.top - inset.bottom;
+    const scale = Math.min(most, w / (x1 - x0 + 2 * pad), h / (y1 - y0 + 2 * pad));
+    const to = {
+      scale,
+      x: inset.left + w / 2 - ((x0 + x1) / 2) * scale,
+      y: inset.top + h / 2 - ((y0 + y1) / 2) * scale,
+    };
+    if (animate && !this.reduced) this.target = to; else { this.camera = to; this.target = null; }
+    this.dirty = true;
+  }
+
+  zoom(factor, cx = this.width / 2, cy = this.height / 2) {
+    const c = this.camera, scale = Math.min(12, Math.max(0.03, c.scale * factor)), k = scale / c.scale;
+    this.camera = { scale, x: cx - (cx - c.x) * k, y: cy - (cy - c.y) * k };
+    this.target = null;
+    this.touchedCamera = true;
+    this.dirty = true;
+  }
+
+  pick(sx, sy) {
+    const { x, y, scale } = this.camera;
+    const wx = (sx - x) / scale, wy = (sy - y) / scale;
+    let best = -1, distance = Infinity, cell = -1;
+    for (let i = 0; i < this.kind.length; i++) {
+      if (!this.kind[i] || !this.exists(i)) continue;
+      const d = Math.hypot(this.x[i] - wx, this.y[i] - wy);
+      if (this.kind[i] === 1) { if (d < this.radius[i]) cell = i; continue; }
+      const reach = Math.max(this.radius[i] + 2, 7 / scale);
+      if (d < reach && d < distance) { best = i; distance = d; }
+    }
+    return best >= 0 ? best : cell;
+  }
+
+  exists(i) {
+    const born = this.map.nodes[i].born;
+    return born == null || born <= this.time;
+  }
+
+  listen() {
+    const el = this.labelCanvas;
+    const at = (e) => { const r = el.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    const down = new Map();
+    let moved = 0, spread = 0;
+    el.addEventListener("pointerdown", (e) => {
+      el.setPointerCapture(e.pointerId);
+      down.set(e.pointerId, at(e));
+      moved = 0; spread = 0;
+    });
+    el.addEventListener("pointermove", (e) => {
+      const p = at(e);
+      if (!down.has(e.pointerId)) {
+        const i = this.map ? this.pick(...p) : -1;
+        if (i !== this.hovered) { this.hovered = i; this.dirty = true; }
+        el.style.cursor = i >= 0 ? "pointer" : "grab";
+        this.onHover(i, p);
+        return;
+      }
+      const old = down.get(e.pointerId);
+      down.set(e.pointerId, p);
+      if (down.size === 2) {
+        const [a, b] = [...down.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+        if (spread) this.zoom(d / spread, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
+        spread = d; moved = 99;
+        return;
+      }
+      moved += Math.abs(p[0] - old[0]) + Math.abs(p[1] - old[1]);
+      if (moved > 4) {
+        this.camera.x += p[0] - old[0]; this.camera.y += p[1] - old[1];
+        this.target = null; this.touchedCamera = true; this.dirty = true;
+        this.onHover(-1, p);
+      }
+    });
+    const up = (e) => {
+      if (down.delete(e.pointerId) && moved <= 4 && e.type === "pointerup" && this.map) {
+        const i = this.pick(...at(e));
+        this.onSelect(i >= 0 ? this.map.nodes[i].id : null);
+      }
+    };
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+    el.addEventListener("pointerleave", () => { this.hovered = -1; this.onHover(-1, [0, 0]); this.dirty = true; });
+    el.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      this.zoom(Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0016)), ...at(e));
+    }, { passive: false });
+  }
+
+  // ---- drawing ----
+
+  resize() {
+    const box = this.glCanvas.parentElement.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const first = !this.width;
+    this.ratio = Math.min(devicePixelRatio || 1, 2);
+    this.width = box.width; this.height = box.height;
+    for (const c of [this.glCanvas, this.labelCanvas]) {
+      c.width = Math.round(box.width * this.ratio); c.height = Math.round(box.height * this.ratio);
+    }
+    if (this.map && (first || !this.touchedCamera)) this.fit(false);
+    this.dirty = true;
+  }
+
+  setup() {
+    const gl = this.gl;
+    const program = (vs, fs) => {
+      const p = gl.createProgram();
+      for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, source); gl.compileShader(s); gl.attachShader(p, s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      }
+      gl.linkProgram(p);
+      const at = (name) => gl.getUniformLocation(p, name);
+      return { p, view: at("view"), size: at("size"), ratio: at("ratio"), clock: at("clock"), focus: at("focus"), motion: at("motion") };
+    };
+    const array = (shape, sizes) => {
+      const vao = gl.createVertexArray(), base = gl.createBuffer(), data = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, base);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(shape), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, data);
+      const stride = sizes.reduce((a, b) => a + b, 0) * 4;
+      let offset = 0;
+      sizes.forEach((s, i) => {
+        gl.enableVertexAttribArray(i + 1);
+        gl.vertexAttribPointer(i + 1, s, gl.FLOAT, false, stride, offset);
+        gl.vertexAttribDivisor(i + 1, 1);
+        offset += s * 4;
+      });
+      return { vao, data, count: 0 };
+    };
+    const strip = [];
+    for (let i = 0; i <= 14; i++) strip.push(i / 14, -1, i / 14, 1);
+    this.pointProgram = program(POINT_VS, POINT_FS);
+    this.edgeProgram = program(EDGE_VS, EDGE_FS);
+    this.points = array([-1, -1, 1, -1, -1, 1, 1, 1], [2, 4, 4]);
+    this.lines = array(strip, [4, 4]);
+    gl.enable(gl.BLEND);
+    // Premultiplied. Colour with zero alpha adds light, which is what glow is.
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  upload(now) {
+    const gl = this.gl, n = this.kind.length, focus = this.near;
+    const lit = (i) => {
+      if (!focus) return 1;
+      if (this.kind[i] === 1) return focus.has(i) || this.litCells.has(i) ? 1 : 0;
+      return focus.has(i) ? 1 : 0;
+    };
+    if (focus) {
+      this.litCells = new Set();
+      for (const i of focus.keys()) if (this.cellOf[i] >= 0) this.litCells.add(this.cellOf[i]);
+    }
+    const out = [];
+    const put = (i) => {
+      const cell = this.kind[i] === 1;
+      const age = this.pulses.has(i) ? (now - this.pulses.get(i)) / 1000 : -1;
+      const grow = i === this.selected || i === this.hovered ? 1.35 : 1;
+      out.push(
+        this.x[i], this.y[i],
+        cell ? this.radius[i] : this.radius[i] * grow,
+        cell ? this.cellHeat[i] * 0.25 : this.ci[i], cell ? 0 : this.delta[i],
+        this.exists(i) ? 1 : 0,
+        cell ? 0 : this.kind[i] === 3 ? 2 : 1, this.map.nodes[i].pending ? 1 : 0, lit(i), cell ? -1 : age,
+      );
+    };
+    for (const c of this.cells) if (this.kind[c] === 1) put(c);
+    for (let i = 0; i < n; i++) if (this.kind[i] > 1) put(i);
+    // A file's own top-level code has no point of its own; ripple the cell's centre.
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.points.data);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.DYNAMIC_DRAW);
+    this.points.count = out.length / 10;
+
+    const { edges } = this.map, rows = [];
+    const heatOf = (i) => (this.kind[i] === 1 ? 0 : tone(this.ci[i] + this.delta[i]));
+    let list = this.drawn;
+    if (list.length > this.edgeBudget) {
+      const own = (i) => focus && (this.roots.has(edges[i][0]) || this.roots.has(edges[i][1]));
+      list = [...list]
+        .sort((a, b) => own(b) - own(a) || heatOf(edges[b][1]) - heatOf(edges[a][1]) || a - b)
+        .slice(0, this.edgeBudget);
+    }
+    for (const e of list) {
+      const [s, d] = edges[e];
+      if (!this.exists(s) || !this.exists(d)) continue;
+      const emphasis = !focus ? 0 : this.roots.has(d) ? 1 : this.roots.has(s) ? 2 : 0;
+      rows.push(this.x[s], this.y[s], this.x[d], this.y[d], heatOf(d), emphasis, (e * 0.618) % 1, 1);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.lines.data);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rows), gl.DYNAMIC_DRAW);
+    this.lines.count = rows.length / 8;
+  }
+
+  frame(now) {
+    requestAnimationFrame(this.frame);
+    if (!this.map || !this.width || document.hidden || this.paused) return;
+    if (this.target) {
+      const c = this.camera, t = this.target, k = 0.14;
+      c.x += (t.x - c.x) * k; c.y += (t.y - c.y) * k; c.scale += (t.scale - c.scale) * k;
+      if (Math.abs(t.scale - c.scale) < t.scale * 0.002 && Math.hypot(t.x - c.x, t.y - c.y) < 0.4) this.target = null;
+      this.moved = true;
+    }
+    for (const [i, at] of this.pulses) if (now - at > PULSE_SECONDS * 1000) this.pulses.delete(i);
+    const animated = !this.reduced || this.pulses.size;
+    if (!this.dirty && !this.moved && !animated) return;
+    if (this.dirty || this.pulses.size) this.upload(now);
+
+    const gl = this.gl, { x, y, scale } = this.camera, r = this.ratio;
+    gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
+    gl.clearColor(0.063, 0.055, 0.051, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const use = (program) => {
+      gl.useProgram(program.p);
+      gl.uniform4f(program.view, x * r, y * r, scale * r, 0);
+      gl.uniform2f(program.size, this.glCanvas.width, this.glCanvas.height);
+    };
+    const cells = this.cells.reduce((a, c) => a + (this.kind[c] === 1), 0);
+    use(this.pointProgram);
+    gl.bindVertexArray(this.points.vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, cells);
+    use(this.edgeProgram);
+    gl.uniform1f(this.edgeProgram.ratio, r * Math.min(1.1, 0.45 + scale * 0.5));
+    gl.uniform1f(this.edgeProgram.clock, (now / 1000) % 1000);
+    gl.uniform1f(this.edgeProgram.focus, this.near ? 1 : 0);
+    gl.uniform1f(this.edgeProgram.motion, this.reduced ? 0 : 1);
+    gl.bindVertexArray(this.lines.vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 30, this.lines.count);
+    use(this.pointProgram);
+    gl.bindVertexArray(this.points.vao);
+    this.offsetInstances(cells);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.points.count - cells);
+    this.offsetInstances(0);
+    if (this.dirty || this.moved || this.lastScale !== scale || this.lastX !== x || this.lastY !== y) this.write();
+    [this.lastScale, this.lastX, this.lastY] = [scale, x, y];
+    this.dirty = this.moved = false;
+  }
+
+  /** WebGL 2 has no base instance, so move the attribute pointers instead. */
+  offsetInstances(first) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.points.data);
+    [[1, 2, 0], [2, 4, 8], [3, 4, 24]].forEach(([at, size, offset]) =>
+      gl.vertexAttribPointer(at, size, gl.FLOAT, false, 40, first * 40 + offset));
+  }
+
+  /** Text, most important first, skipping whatever would overlap. */
+  write() {
+    const c = this.text, { x, y, scale } = this.camera, { nodes } = this.map;
+    c.setTransform(this.ratio, 0, 0, this.ratio, 0, 0);
+    c.clearRect(0, 0, this.width, this.height);
+    c.textBaseline = "middle";
+    c.lineJoin = "round";
+    const taken = [];
+    const put = (text, wx, wy, { font, color, dy = 0, center = true, force = false }) => {
+      const sx = wx * scale + x, sy = wy * scale + y + dy;
+      if (sx < -80 || sy < -20 || sx > this.width + 80 || sy > this.height + 20) return;
+      c.font = font;
+      const w = c.measureText(text).width, h = parseInt(font.match(/(\d+)px/)[1], 10) + 3;
+      const box = [center ? sx - w / 2 : sx, sy - h / 2, w, h];
+      if (!force && taken.some((b) => box[0] < b[0] + b[2] + 6 && b[0] < box[0] + box[2] + 6 && box[1] < b[1] + b[3] && b[1] < box[1] + box[3])) return;
+      taken.push(box);
+      c.strokeStyle = "rgb(16 14 13 / 0.85)"; c.lineWidth = 3;
+      c.strokeText(text, box[0], sy);
+      c.fillStyle = color;
+      c.fillText(text, box[0], sy);
+    };
+    const mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+    const visible = (i) => this.kind[i] && this.exists(i) && (!this.near || this.near.has(i) || this.litCells?.has(i));
+
+    for (const i of [this.hovered, this.selected]) {
+      if (i >= 0 && this.kind[i]) {
+        const below = this.kind[i] === 1 ? this.radius[i] * scale + 10 : -(this.radius[i] * scale + 11);
+        put(nodes[i].name, this.x[i], this.y[i], { font: `600 13px ${mono}`, color: "#fff", dy: below, force: true });
+      }
+    }
+    // Directories, when far enough out for them to be the unit of interest.
+    if (scale < 1.1 && !this.near) {
+      const groups = new Map();
+      for (const i of this.cells) {
+        const p = nodes[i].parent;
+        if (p == null || !this.exists(i)) continue;
+        const g = groups.get(p) ?? [0, 0, 0, Infinity];
+        const m = this.radius[i] ** 2;
+        g[0] += this.x[i] * m; g[1] += this.y[i] * m; g[2] += m;
+        g[3] = Math.min(g[3], this.y[i] - this.radius[i]);
+        groups.set(p, g);
+      }
+      for (const [p, g] of [...groups].sort((a, b) => b[1][2] - a[1][2]).slice(0, 40)) {
+        const path = nodes[p].kind === "repo" ? nodes[p].name : nodes[p].id.split(":").slice(1).join(":") + "/";
+        put(path, g[0] / g[2], g[3], { font: `600 12px system-ui, sans-serif`, color: "#d9cfc4", dy: -10 });
+      }
+    }
+    const hot = this.hottest(this.near ? 0 : 14);
+    if (scale > 0.45) for (const h of hot) {
+      if (this.kind[h.i] === 2) put(h.node.name, this.x[h.i], this.y[h.i], { font: `11px ${mono}`, color: heatColor(Math.max(h.heat, 0.7)), dy: -(this.radius[h.i] * scale + 9) });
+    }
+    if (scale > 0.7) for (const i of [...this.cells].sort((a, b) => this.radius[b] - this.radius[a])) {
+      if (visible(i)) put(nodes[i].name, this.x[i], this.y[i], { font: `11px system-ui, sans-serif`, color: "#a89c90", dy: this.radius[i] * scale + 9 });
+    }
+    if (scale > 2.1 || this.near) for (let i = 0; i < nodes.length; i++) {
+      if (this.kind[i] > 1 && visible(i)) put(nodes[i].name, this.x[i], this.y[i], { font: `10px ${mono}`, color: "#cfc5ba", dy: -(this.radius[i] * scale + 8) });
+    }
+  }
+}
+
+function hilbert(side, d) {
+  let x = 0, y = 0;
+  for (let s = 1; s < side; s *= 2) {
+    const rx = 1 & (d >> 1), ry = 1 & (d ^ rx);
+    if (!ry) { if (rx) { x = s - 1 - x; y = s - 1 - y; } [x, y] = [y, x]; }
+    x += s * rx; y += s * ry;
+    d >>= 2;
+  }
+  return [x, y];
+}

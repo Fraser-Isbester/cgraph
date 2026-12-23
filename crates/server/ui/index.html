@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cgraph</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="#/map"><img src="icon.svg" alt="" width="22" height="22">cgraph</a>
+    <nav aria-label="Views">
+      <a href="#/map">Map</a>
+      <a href="#/hot">Hot</a>
+      <a href="#/branches">Branches</a>
+      <a href="#/flow">Flow</a>
+    </nav>
+    <div class="search">
+      <input id="search" type="search" placeholder="Find a symbol or file" aria-label="Find a symbol or file" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="found">
+      <kbd>/</kbd>
+      <ul id="found" role="listbox" hidden></ul>
+    </div>
+    <div id="where"></div>
+    <div id="live" role="status"></div>
+  </header>
+  <main>
+    <section id="map" aria-label="Map">
+      <canvas id="gl"></canvas>
+      <canvas id="labels"></canvas>
+      <div id="controls"></div>
+      <div id="legend"></div>
+      <div id="time"></div>
+      <div id="tip" hidden></div>
+    </section>
+    <section id="page" hidden></section>
+    <aside id="panel" aria-label="Details"></aside>
+  </main>
+  <noscript>cgraph draws its views with JavaScript. The same answers are available from the command line: try <code>cgraph hot</code>.</noscript>
+</body>
+</html>
