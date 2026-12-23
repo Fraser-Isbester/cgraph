@@ -406,3 +406,21 @@ fn go_imports_with_the_same_last_element_do_not_displace_each_other() {
         &["r:main.go::one -calls> r:a/foo/x.go::Run", "r:main.go::two -calls> r:b/foo/x.go::Run"],
     );
 }
+
+#[test]
+fn a_python_stub_does_not_hide_its_implementation() {
+    let user = ("r:use.py", "import util\ndef go(): util.run()\n");
+    let stub = ("r:util.pyi", "def run() -> None: ...\n");
+    let g = graph(&[("r:util.py", "def run(): pass\n"), stub, user]);
+    has(&g, &["r:use.py::go -calls> r:util.py::run"]);
+    has(&graph(&[stub, user]), &["r:use.py::go -calls> r:util.pyi::run"]);
+}
+
+#[test]
+fn a_file_name_cannot_pass_for_a_symbol() {
+    let g = graph(&[("r:a.py", "def f(): pass\n"), ("r:a.py::f", "text"), ("r:a.py%3A%3Af", "")]);
+    let paths: Vec<_> = g.nodes.iter().map(|n| (n.path.as_str(), n.qual.as_str())).collect();
+    for node in [("a.py", "f"), ("a.py::f", ""), ("a.py%3A%3Af", "")] {
+        assert!(paths.contains(&node), "{paths:?}");
+    }
+}

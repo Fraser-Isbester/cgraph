@@ -481,7 +481,7 @@ export class GraphView {
       hot.add(i); held += heat(i); last = heat(i);
     }
     const used = new Set();
-    for (const i of hot) for (const u of this.uses[i]) if (this.kind[u] && this.shown(u) && !hot.has(u)) used.add(u);
+    for (const i of hot) for (const u of this.uses[i]) if (this.kind[u] && this.exists(u) && !hot.has(u)) used.add(u);
     // Whatever is selected brings its own surroundings, so that links in the panel lead somewhere.
     this.kept = { nodes: withCells([...hot, ...used, ...around]), hot, used };
   }
@@ -616,9 +616,13 @@ export class GraphView {
     return best >= 0 ? best : cell;
   }
 
-  shown(i) {
+  exists(i) {
     const born = this.map.nodes[i].born;
-    return (born == null || born <= this.time) && (!this.kept || this.kept.nodes.has(i)) && (!this.placed || this.placed.has(i));
+    return born == null || born <= this.time;
+  }
+
+  shown(i) {
+    return this.exists(i) && (!this.kept || this.kept.nodes.has(i)) && (!this.placed || this.placed.has(i));
   }
 
   listen() {

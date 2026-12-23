@@ -64,6 +64,13 @@ impl Target {
         Model::load(cgraph_store::open_read_only(&self.store)?.as_mut())
     }
 
+    /// Whether our store is the one kept by the repository at `location`.
+    fn belongs_to(&self, location: &str) -> bool {
+        let same = |a: &Path, b: &Path| a.canonicalize().ok() == b.canonicalize().ok();
+        git::open(Path::new(location))
+            .is_ok_and(|r| same(&git::default_store(&r), Path::new(&self.store)))
+    }
+
     pub fn refresh(&self) -> Result<()> {
         if let Some(home) = &self.home
             && !Path::new(&self.store).exists()
@@ -74,8 +81,15 @@ impl Target {
         }
         let mut reader = cgraph_store::open_read_only(&self.store)?;
         let mut stale = Vec::new();
-        let repos = reader.repos()?;
-        for repo in &repos {
+        let mut repos = reader.repos()?;
+        for repo in &mut repos {
+            // Moved or copied, git directory and index and all.
+            let moved = self.home.as_ref().filter(|_| !self.belongs_to(&repo.location));
+            if let Some(home) = moved {
+                repo.location = home.to_str().context("the path is not valid UTF-8")?.to_string();
+                stale.push(repo.clone());
+                continue;
+            }
             // An index can outlive its repository, or have been copied from elsewhere.
             let outdated = repo.extractor != cgraph_lang::outline::EXTRACTOR_VERSION;
             if git::open(Path::new(&repo.location)).is_ok() && (outdated || index::is_stale(repo)?)

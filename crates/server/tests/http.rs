@@ -233,6 +233,7 @@ fn an_export_is_complete_and_leaves_nothing_behind() {
     cgraph_server::export(&s.model(), &out).unwrap();
     let ids = read("ids.json");
     let ids: Vec<&str> = ids.as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
+    assert_eq!(ids.len(), s.model().graph.nodes.len());
     let hot = read("hot-dev-symbol.json");
     assert!(hot.as_array().unwrap().len() > 7_000);
     for row in hot.as_array().unwrap().iter().step_by(500) {

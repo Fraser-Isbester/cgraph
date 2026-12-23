@@ -298,3 +298,18 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_change_made_again_is_not_the_squash_of_its_first_time() {
+    // Trunk: 0, P, undone. Branch from 0: P, undone, P again.
+    let parents = vec![vec![], vec![0], vec![1], vec![0], vec![3], vec![4]];
+    let dag = Dag::new(parents, &[0, 1, 2, 3, 4, 5]).unwrap();
+    let ancestry = Ancestry::new(&dag, Some(2));
+    let (p, undo) = (Some(1), Some(2));
+    let patches = [Some(9), p, undo, p, undo, p];
+    let heads = [Head { tip: 5, squash_patch: p }];
+    let got = partition(&dag, &ancestry, Some(2), &heads, &patches);
+    assert_eq!(got.squashed_as, [None]);
+    assert_eq!(got.class(3), Class::Landed { as_commit: 1 });
+    assert_eq!(got.class(5), Class::Dev);
+}

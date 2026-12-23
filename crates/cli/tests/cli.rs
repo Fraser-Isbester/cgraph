@@ -241,6 +241,40 @@ fn in_flight_tells_repositories_apart() {
     assert_eq!(text.matches("commits ahead").count(), 1, "{text}");
 }
 
+#[test]
+fn in_flight_looks_at_every_branch() {
+    let r = sample();
+    for i in 0..40 {
+        let text = format!("def g{i}():\n    return {i}\n");
+        r.commit(&format!("b{i}"), &[(&format!("f{i}.py"), &text)], "work", T + 100 + i);
+    }
+    for i in [0, 39] {
+        let ask = json!({ "name": "in_flight", "arguments": { "filter": format!("f{i}.py") } });
+        let got = mcp(&r, &[modern(1, "tools/call", ask)]);
+        assert!(text_of(&got[0]).contains(&format!("::g{i}")), "{}", text_of(&got[0]));
+    }
+}
+
+#[test]
+fn an_index_follows_its_repository_when_it_moves() {
+    let mut r = sample();
+    r.text(&["index"]);
+    let name = r.dir.path().file_name().unwrap().to_str().unwrap().to_string();
+    let away = tempfile::tempdir().unwrap();
+    let to = away.path().join("elsewhere");
+    std::fs::rename(r.dir.path(), &to).unwrap();
+    std::fs::create_dir(r.dir.path()).unwrap();
+    r.repo = git2::Repository::open(&to).unwrap();
+    r.commit("trunk", &[("late.py", "def late():\n    return 1\n")], "after the move", T + 500);
+    let hot = ok(cgraph(&to, &["--json", "hot"]));
+    let hot: Value = serde_json::from_str(&hot).unwrap();
+    let late = hot.as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap());
+    assert_eq!(
+        late.filter(|id| id.ends_with("late")).collect::<Vec<_>>(),
+        [format!("{name}:late.py::late")]
+    );
+}
+
 fn mcp(r: &Repo, messages: &[Value]) -> Vec<Value> {
     mcp_with(r, &[], messages)
 }

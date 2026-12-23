@@ -377,5 +377,17 @@ fn a_local_hides_a_name_only_where_it_can_be_seen() {
         let source = format!("package p\nfunc f() {{ {body} }}\n");
         assert_eq!(count(Language::Go, &source), outer, "Go: {body}");
     }
-    assert_eq!(count(Language::Python, "def f():\n    h()\n    h = 1\n"), 0);
+    let python = [
+        ("h(); h = 1", 0),
+        ("(lambda h: h)(1); h()", 1),
+        ("(lambda x=h(): x)(1)", 1),
+        ("(lambda h=h(): h)(1)", 1),
+        ("[h for h in h()]; h()", 2),
+        ("{h: 1 for a in h() for h in g(h) if h}; h()", 2),
+        ("[(h := a) for a in b]; h()", 0),
+        ("with a as h: h()", 0),
+    ];
+    for (body, outer) in python {
+        assert_eq!(count(Language::Python, &format!("def f():\n    {body}\n")), outer, "{body}");
+    }
 }

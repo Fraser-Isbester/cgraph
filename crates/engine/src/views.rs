@@ -654,23 +654,16 @@ impl Model {
                 buckets[at(r.commits[a.commit as usize].commit_time)].arrivals += 1;
             }
         }
-        // A shallow clone has symbols that no commit in it added. What is there now, less what
-        // came since, is what it began with.
-        let cut: Vec<&RepoModel> = self
-            .repos
+        // Some symbols have no commit that added them: a shallow clone began with them, or they
+        // were written in a merge.
+        let now = self
+            .graph
+            .nodes
             .iter()
-            .filter(|r| {
-                let trunk = &r.partition.trunk;
-                (0..).zip(&r.commits).any(|(i, c)| c.boundary && trunk.contains(i))
-            })
-            .collect();
-        let now = self.graph.nodes.iter().enumerate().filter(|(i, n)| {
-            !n.qual.is_empty()
-                && cut.iter().any(|r| r.repo.name == n.repo)
-                && !self.pending.contains(&(*i as NodeIx))
-        });
-        let since: i64 = cut.iter().flat_map(|r| &r.births).map(|b| i64::from(b.delta)).sum();
-        let mut alive = now.count() as i64 - since;
+            .enumerate()
+            .filter(|(i, n)| !n.qual.is_empty() && !self.pending.contains(&(*i as NodeIx)))
+            .count();
+        let mut alive = now as i64 - net.iter().sum::<i64>();
         for (b, n) in buckets.iter_mut().zip(net) {
             alive += n;
             b.symbols = alive;

@@ -257,19 +257,18 @@ proptest! {
         let t = m.timeline();
         let counted: u32 = t.buckets.iter().map(|b| b.ci + b.delta).sum();
         prop_assert_eq!(counted as usize, m.events.len());
-        // Every symbol on trunk was born there, and every other was retired.
         let alive = m.graph.nodes.iter().enumerate()
             .filter(|(i, n)| !n.qual.is_empty() && !m.pending.contains(&(*i as u32)))
             .count() as i64;
-        let merges = m.repos[0].partition.trunk.len()
-            - m.repos[0].commits.iter().filter(|c| c.parents.len() < 2)
-                .filter(|c| m.repos[0].partition.trunk.contains(m.repos[0].find(c.oid).unwrap())).count();
-        let whole = m.repos[0].commits.iter().all(|c| {
-            !c.boundary || !m.repos[0].partition.trunk.contains(m.repos[0].find(c.oid).unwrap())
-        });
         // Without a change there is no time to show anything at.
-        if let Some(last) = t.buckets.last() && (merges == 0 || !whole) {
+        if let Some(last) = t.buckets.last() {
             prop_assert_eq!(last.symbols, alive);
+        }
+        prop_assert!(t.buckets.iter().all(|b| b.symbols >= 0));
+        // Every symbol on trunk was born there, and every other was retired.
+        let net: i64 = m.repos[0].births.iter().map(|b| i64::from(b.delta)).sum();
+        if m.repos[0].commits.iter().all(|c| !c.boundary) {
+            prop_assert_eq!(net, alive);
         }
         m.map(20);
     }

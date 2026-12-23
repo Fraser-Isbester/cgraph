@@ -71,11 +71,12 @@ pub fn partition(
     let on_trunk = dag.reachable(trunk);
 
     let times = repetitions(dag, ancestry, patches);
-    let mut on_trunk_as: HashMap<Digest, Vec<CommitIx>> = HashMap::new();
+    let mut made: HashMap<Digest, Vec<CommitIx>> = HashMap::new();
     let mut landed: HashMap<(Digest, u32), CommitIx> = HashMap::new();
     for &c in dag.order() {
-        if let (true, Some(patch)) = (on_trunk.contains(c), patches[c as usize]) {
-            on_trunk_as.entry(patch).or_default().push(c);
+        let Some(patch) = patches[c as usize] else { continue };
+        made.entry(patch).or_default().push(c);
+        if on_trunk.contains(c) {
             landed.entry((patch, times[c as usize])).or_insert(c);
         }
     }
@@ -86,9 +87,19 @@ pub fn partition(
             if on_trunk.contains(h.tip) {
                 return None;
             }
+            let made = made.get(&h.squash_patch?)?;
+            // A branch that made this change, reverted it and made it again is not what a
+            // first time on trunk took in.
+            let own = made
+                .iter()
+                .filter(|&&c| !on_trunk.contains(c) && (c == h.tip || ancestry.has_seen(h.tip, c)))
+                .map(|&c| times[c as usize])
+                .max()
+                .unwrap_or(0);
             // The earliest one that the branch was not built on.
-            let candidates = on_trunk_as.get(&h.squash_patch?)?;
-            candidates.iter().copied().find(|&t| !ancestry.has_seen(h.tip, t))
+            made.iter().copied().find(|&t| {
+                on_trunk.contains(t) && times[t as usize] >= own && !ancestry.has_seen(h.tip, t)
+            })
         })
         .collect();
 

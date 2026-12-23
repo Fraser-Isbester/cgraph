@@ -446,12 +446,12 @@ fn in_flight(m: &Model, filter: &str) -> Result<String> {
         .flat_map(|r| r.branches.iter().map(move |b| (&r.repo.name, b)))
         .filter(|(repo, b)| is_active(repo, &b.name))
         .collect();
-    for (repo, b) in active.iter().take(30) {
-        let mut touched: Vec<String> =
-            b.work.touched.keys().map(|n| m.graph.node(*n).id()).filter(|id| hit(id)).collect();
-        if touched.is_empty() {
-            continue;
-        }
+    let touching = active.iter().filter_map(|(repo, b)| {
+        let ids = b.work.touched.keys().map(|n| m.graph.node(*n).id());
+        let touched: Vec<String> = ids.filter(|id| hit(id)).collect();
+        (!touched.is_empty()).then_some((repo, b, touched))
+    });
+    for (repo, b, mut touched) in touching.take(30) {
         let more = touched.len().saturating_sub(12);
         touched.truncate(12);
         writeln!(

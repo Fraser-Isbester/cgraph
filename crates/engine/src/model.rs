@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use cgraph_core::contention::BranchWork;
-use cgraph_core::dag::{Ancestry, Dag};
+use cgraph_core::dag::{Ancestry, CommitSet, Dag};
 use cgraph_core::flow::{self, Arrival};
 use cgraph_core::graph::{Adjacency, NodeIx, NodeKind};
 use cgraph_core::heat::{self, Heat};
@@ -48,7 +48,7 @@ pub struct Event {
     pub parsed: bool,
 }
 
-/// A trunk change to the number of symbols, for growth over time.
+/// A change to the number of symbols on trunk, when trunk took it in.
 #[derive(Clone, Copy, Debug)]
 pub struct Birth {
     pub time: i64,
@@ -143,6 +143,8 @@ impl Model {
         let mut repos = Vec::new();
         for (i, s) in snapshots.into_iter().enumerate() {
             let name = s.repo.name.clone();
+            // Whatever is deleted rolls up to it, even when nothing is left.
+            graph.pending(&name, "", "", NodeKind::Repo);
             let built = build_repo(i as u32, s, &mut graph, &mut events, &mut pending)
                 .with_context(|| format!("repository {name}"))?;
             repos.push(built);
@@ -447,7 +449,36 @@ fn build_repo(
         })
         .collect();
 
-    let mut births = Vec::new();
+    let mut births: Vec<Birth> = Vec::new();
+    let mut absorbed = CommitSet::new(dag.len());
+    // Per symbol: whether trunk has it by now, and the birth that said so last. Two branches
+    // that add the same thing add it once.
+    let mut alive: HashMap<KeyIx, (bool, usize)> = HashMap::new();
+    for c in trunk.map(|t| dag.first_parents(t)).unwrap_or_default() {
+        let mut taken_in = Vec::new();
+        dag.absorb(&mut absorbed, [c], |b| taken_in.push(b));
+        taken_in.sort_unstable_by_key(|&b| dag.rank(b));
+        let mut delta = 0;
+        let mut set = |key: KeyIx, was: bool, is: bool| {
+            let before = alive.insert(key, (is, births.len())).map_or(was, |(is, _)| is);
+            delta += i32::from(is) - i32::from(before);
+        };
+        let taken_in = taken_in.iter().flat_map(|&b| &changes[b as usize]);
+        for ch in taken_in.filter(|ch| ch.kind != NodeKind::File) {
+            if let Some(from) = ch.from {
+                set(from, true, false);
+            }
+            set(ch.key, ch.old.is_some() && ch.from.is_none(), ch.new.is_some());
+        }
+        births.push(Birth { time: commit_times[c as usize], delta });
+    }
+    // How a merge settled a conflict is not recorded, but what came of it is there to see.
+    for (key, (said, last)) in alive {
+        let there = node_of.get(&key).is_some_and(|n| !pending.contains(n));
+        births[last].delta += i32::from(there) - i32::from(said);
+    }
+    births.retain(|b| b.delta != 0);
+
     let mut quiet_commits = 0;
     // Moving code without changing it is not attention to that code.
     let real = |ch: &&Change| ch.from.is_none() || ch.old != ch.new;
@@ -478,16 +509,6 @@ fn build_repo(
                 gone,
                 parsed,
             });
-        }
-        if !dev {
-            let delta: i32 = list
-                .iter()
-                .filter(|ch| ch.kind != NodeKind::File && ch.from.is_none())
-                .map(|ch| i32::from(ch.old.is_none()) - i32::from(ch.new.is_none()))
-                .sum();
-            if delta != 0 {
-                births.push(Birth { time: commits[c].commit_time, delta });
-            }
         }
     }
     births.sort_by_key(|b| b.time);

@@ -60,6 +60,9 @@ impl Node {
 }
 
 pub fn node_id(repo: &str, path: &str, qual: &str) -> String {
+    // Git allows a file called `a.py::f`, which must not pass for `f` in `a.py`.
+    let escaped = path.contains([':', '%']).then(|| path.replace('%', "%25").replace(':', "%3A"));
+    let path = escaped.as_deref().unwrap_or(path);
     if qual.is_empty() { format!("{repo}:{path}") } else { format!("{repo}:{path}::{qual}") }
 }
 
@@ -643,8 +646,12 @@ impl Linker {
                 .collect();
             self.bases.insert(file + i as u32, (ix, bases));
         }
+        // A stub beside its implementation describes the same module.
+        let stub = f.path.strip_suffix(".pyi").is_some_and(|stem| {
+            self.module_of.contains_key(&(f.repo.clone(), format!("{stem}.py"), String::new()))
+        });
         for n in BTreeSet::from([name, from_repo_root]) {
-            if !n.is_empty() {
+            if !n.is_empty() && !stub {
                 self.python.entry(n).or_default().push(ix);
             }
         }

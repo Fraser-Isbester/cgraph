@@ -16,7 +16,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Parser, Tree};
 
 /// Bump when hashes or outlines change meaning. Stores built by another version re-index.
-pub const EXTRACTOR_VERSION: u32 = 5;
+pub const EXTRACTOR_VERSION: u32 = 6;
 
 /// Files above this size are tracked as opaque blobs. Hand-written source does not get
 /// this large, and parsing machine-written megabytes buys no insight.
@@ -907,7 +907,7 @@ impl<'a, 't> Mentions<'a, 't> {
         match self.binding(up, up_field, field, stack, name) {
             Role::Binds => {
                 let scope = self.scope(stack);
-                self.locals.entry(name).or_default().push(scope);
+                self.locals.entry(name).or_default().extend(scope);
             }
             Role::Label => {}
             Role::Mention => self.push(name.to_string(), ref_kind, node.start_byte()),
@@ -994,9 +994,43 @@ impl<'a, 't> Mentions<'a, 't> {
         }
     }
 
-    /// Where the name bound under `stack` can be seen. Python's locals belong to the whole
-    /// function; elsewhere a name means what it did before until its declaration ends.
-    fn scope(&self, stack: &Stack) -> Range<usize> {
+    /// Where the name bound under `stack` can be seen, in one or two pieces.
+    fn scope(&self, stack: &Stack) -> [Range<usize>; 2] {
+        if self.language != Language::Python {
+            return [self.block_scope(stack), 0..0];
+        }
+        // Locals belong to the whole function, save for those of the expressions that have a
+        // scope of their own.
+        let mut around = stack.iter().rev().skip_while(|(kind, ..)| {
+            !matches!(
+                *kind,
+                "lambda_parameters"
+                    | "for_in_clause"
+                    | "parameters"
+                    | "assignment"
+                    | "for_statement"
+                    | "named_expression"
+                    | "as_pattern_target"
+            )
+        });
+        let part = |node: Node, field| node.child_by_field_name(field).map(|n| n.byte_range());
+        match (around.next(), around.next()) {
+            // Defaults are worked out outside.
+            (Some(("lambda_parameters", ..)), Some((_, _, lambda))) => {
+                [part(*lambda, "body").unwrap_or(lambda.byte_range()), 0..0]
+            }
+            (Some(("for_in_clause", ..)), Some((_, _, whole))) => {
+                // So is the first thing to go through.
+                let first = named(*whole).into_iter().find(|n| n.kind() == "for_in_clause");
+                let through = first.and_then(|n| part(n, "right")).unwrap_or(0..0);
+                [whole.start_byte()..through.start, through.end..whole.end_byte()]
+            }
+            _ => [0..usize::MAX, 0..0],
+        }
+    }
+
+    /// Rust and Go: a name means what it did before until its declaration ends.
+    fn block_scope(&self, stack: &Stack) -> Range<usize> {
         const EVERYWHERE: Range<usize> = 0..usize::MAX;
         let outward = || stack.iter().rev().map(|&(kind, _, node)| (kind, node));
         let part = |node: Node, field| node.child_by_field_name(field).unwrap_or(node).byte_range();

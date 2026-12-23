@@ -10,9 +10,6 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Nodes with a page of their own: what is on the map, then the rest by the same ranking.
-const DETAILS: usize = 50_000;
-
 /// Details per file. One file each would be thousands of tiny requests' worth of files, one
 /// file for all would be megabytes before anything shows.
 const SHARD: usize = 40;
@@ -52,11 +49,12 @@ pub fn export(model: &Model, out: &Path) -> Result<()> {
     }
     write("map.json", &model.map(MAP_NODES))?;
     let details = model.details(DEFAULT_HALF_LIFE);
-    let ids: Vec<String> = model.map(DETAILS).nodes.into_iter().map(|n| n.id).collect();
+    // All of them, not only those on the map: tables and search lead to the rest.
+    let ids: Vec<String> = model.graph.nodes.iter().map(|n| n.id()).collect();
     for (i, shard) in ids.chunks(SHARD).enumerate() {
         let mut out = BTreeMap::new();
         for id in shard {
-            let n = model.graph.find(id).context("map nodes come from the graph")?;
+            let n = model.graph.find(id).context("every node can be found")?;
             out.insert(id, details.of(n, HISTORY_ROWS));
         }
         write(&format!("detail-{i}.json"), &out)?;

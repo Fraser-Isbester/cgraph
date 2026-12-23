@@ -589,3 +589,31 @@ fn a_small_map_keeps_what_is_used_most_as_well_as_what_is_hot() {
     assert!(names.contains(&"hub") && names.contains(&"busy"), "{names:?}");
     assert_eq!(map.nodes.len() + map.omitted, m.graph.nodes.len());
 }
+
+#[test]
+fn deleting_the_last_file_leaves_its_history_in_the_repository() {
+    let s = Scratch::new();
+    let a = s.commit(&[], &base(), "a");
+    s.branch("trunk", s.commit(&[a], &Default::default(), "nothing left"));
+    let m = s.model();
+    assert!(!m.events.is_empty());
+    let root = m.graph.find("repo:").unwrap();
+    assert!(m.events.iter().all(|e| e.node == root));
+}
+
+#[test]
+fn what_two_branches_add_alike_is_born_once_and_when_it_lands() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let more = with(&base(), "new.py", &body("same", 1));
+    let (one, two) = (s.commit(&[root], &more, "one"), s.commit(&[root], &more, "two"));
+    let merge = s.commit(&[root, one], &more, "merge one");
+    let last = s.commit(&[merge, two], &more, "merge two");
+    s.branch("trunk", last);
+    let m = s.model();
+    let r = &m.repos[0];
+    let births: Vec<(i64, i32)> = r.births.iter().map(|b| (b.time, b.delta)).collect();
+    let at = |subject| r.commits.iter().find(|c| c.subject == subject).unwrap().commit_time;
+    assert_eq!(births[1..], [(at("merge one"), 1)]);
+    assert_eq!(births[0].0, at("init"));
+}
