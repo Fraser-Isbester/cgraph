@@ -12,6 +12,7 @@ use cgraph_core::graph::{Direction, EdgeKind, Evidence, NodeIx, NodeKind};
 use cgraph_core::heat::{Heat, momentum, to_f64};
 use cgraph_core::partition::Class;
 use cgraph_core::revert::UndoKind;
+use cgraph_lang::highlight::{Class as TextClass, highlight};
 use cgraph_lang::link::too_common;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1237,7 +1238,7 @@ pub struct Map {
     /// are added up per node and period, so none is missing but their times are coarse.
     pub events: Vec<[i64; 4]>,
     pub latest: i64,
-    /// Nodes left out because of the limit, folded into their nearest shown ancestor.
+    /// Code left out because of the limit. Its heat and links are on its nearest shown ancestor.
     pub omitted: usize,
 }
 
@@ -1302,22 +1303,34 @@ impl Model {
             }
         }
 
-        // Structure first, then the busiest and most used symbols until the limit.
-        let rank = |n: NodeIx| {
+        // Structure first, then the busiest and the most used symbols in turn until the limit:
+        // code that is quiet but relied on everywhere matters as much as what is hot.
+        let users = |n: NodeIx| self.adjacency.neighbors(n, Direction::Dependents).len();
+        let mut turn: Vec<u32> = vec![u32::MAX; self.graph.nodes.len()];
+        let mut line: Vec<NodeIx> = (0..self.graph.nodes.len() as NodeIx).collect();
+        let mut queue = |line: &[NodeIx]| {
+            for (at, &n) in line.iter().enumerate() {
+                turn[n as usize] = turn[n as usize].min(at as u32);
+            }
+        };
+        line.sort_by_cached_key(|&n| (std::cmp::Reverse(heat[n as usize].dev()), n));
+        queue(&line);
+        line.sort_by_cached_key(|&n| (std::cmp::Reverse(users(n)), n));
+        queue(&line);
+        let tier = |n: NodeIx| {
             let node = self.graph.node(n);
-            let tier = match node.kind {
+            let kind = match node.kind {
                 NodeKind::Repo => 0,
                 NodeKind::Directory => 1,
                 NodeKind::File if node.language.is_some() => 2,
                 NodeKind::External => 4,
                 NodeKind::File => 5,
                 _ => 3,
-            } + if self.is_code(n) { 0 } else { 6 };
-            let users = self.adjacency.neighbors(n, Direction::Dependents).len();
-            (tier, std::cmp::Reverse(heat[n as usize].dev()), std::cmp::Reverse(users), n)
+            };
+            kind + if self.is_code(n) { 0 } else { 6 }
         };
         let mut order: Vec<NodeIx> = (0..self.graph.nodes.len() as NodeIx).collect();
-        order.sort_by_cached_key(|&n| rank(n));
+        order.sort_by_cached_key(|&n| (tier(n), turn[n as usize], n));
         let mut keep: HashSet<NodeIx> = HashSet::new();
         for n in order {
             if keep.len() >= limit {
@@ -1385,7 +1398,7 @@ impl Model {
                         kind: node.kind.name(),
                         parent: node.parent.map(|p| new_ix[&p]),
                         tokens: node.tokens,
-                        dependents: self.adjacency.neighbors(n, Direction::Dependents).len() as u32,
+                        dependents: users(n) as u32,
                         born: born[n as usize],
                         pending: self.pending.contains(&n),
                         muted: !self.is_code(n)
@@ -1399,7 +1412,9 @@ impl Model {
             provenances: provenances.to_vec(),
             events,
             latest: self.latest,
-            omitted: self.graph.nodes.len() - new_ix.len(),
+            omitted: (0..self.graph.nodes.len() as NodeIx)
+                .filter(|n| tier(*n) <= 3 && !new_ix.contains_key(n))
+                .count(),
         }
     }
 }
@@ -1413,6 +1428,8 @@ pub struct Source {
     pub text: String,
     /// `[first line, last line, heat]`, outermost first.
     pub spans: Vec<(u32, u32, f64)>,
+    /// The text as runs of `[length in UTF-16 units, class]`. Empty for languages not parsed.
+    pub runs: Vec<(u32, TextClass)>,
 }
 
 impl Model {
@@ -1437,7 +1454,8 @@ impl Model {
                 (node.start, node.end, round(to_f64(heat[x as usize].dev())))
             })
             .collect();
-        Some(Source { path: file.path.clone(), text, spans })
+        let runs = file.language.and_then(|l| highlight(l, text.as_bytes())).unwrap_or_default();
+        Some(Source { path: file.path.clone(), text, spans, runs })
     }
 }
 

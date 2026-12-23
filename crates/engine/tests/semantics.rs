@@ -542,3 +542,25 @@ fn a_link_is_as_sure_as_its_best_evidence() {
         assert_eq!(uses("repo:app.py"), Some(("syntax", 2)));
     }
 }
+
+#[test]
+fn a_small_map_keeps_what_is_used_most_as_well_as_what_is_hot() {
+    let s = Scratch::new();
+    let users: String =
+        (0..12).map(|i| format!("def user{i}(x):\n    return hub(x) + {i}\n")).collect();
+    let quiet = (0..12).map(|i| format!("def quiet{i}(x):\n    return {i}\n")).collect::<String>();
+    let all = |n: u32| {
+        let app = format!("from lib import hub\n{users}{}", body("busy", n));
+        files(&[("lib.py", "def hub(x):\n    return x\n"), ("app.py", &app), ("q.py", &quiet)])
+    };
+    let mut at = s.commit(&[], &all(0), "init");
+    for n in 1..4 {
+        at = s.commit(&[at], &all(n), "busy");
+    }
+    s.branch("trunk", at);
+    let m = s.model();
+    let map = m.map(7);
+    let names: Vec<_> = map.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"hub") && names.contains(&"busy"), "{names:?}");
+    assert_eq!(map.nodes.len() + map.omitted, m.graph.nodes.len());
+}

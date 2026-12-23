@@ -54,6 +54,7 @@ async function start() {
     $("map").replaceChildren(h("div", { class: "unavailable" }, h("p", {}, `${e.message}. The other views work without it.`)));
   }
   search();
+  grip();
   addEventListener("hashchange", route);
   addEventListener("resize", () => { if (state.view) state.view.inset = insets(); });
   addEventListener("keydown", keys);
@@ -103,7 +104,7 @@ function route() {
   const pages = { hot: hotPage, branches: branchesPage, flow: flowPage };
   const page = pages[name];
   $("map").hidden = !!page;
-  $("panel").hidden = !!page;
+  $("panel").hidden = $("grip").hidden = !!page;
   $("page").hidden = !page;
   if (state.view) state.view.paused = !!page;
   if (page) {
@@ -137,7 +138,7 @@ function controls() {
     h("span", { class: "ramp" }, "cold", swatches, "hot"),
     h("span", {}, h("i", { class: "ring" }), "unlanded work"),
     h("span", {}, h("i", { class: "ring hollow" }), "new on a branch"),
-    state.map.omitted ? h("span", { class: "dim" }, `${count(state.map.omitted)} quieter nodes not drawn`) : "");
+    state.map.omitted ? h("span", { class: "dim" }, `${count(state.map.omitted)} more symbols counted in their files`) : "");
 }
 
 function timeStrip() {
@@ -258,7 +259,9 @@ async function detailPanel(id) {
   const blast = d.blast_radius.reduce((a, b) => a + b, 0);
   const links = (title, list) => list.length ? section(`${title} (${count(list.length)})`,
     h("ul", { class: "links" }, more(list, 10, (l) => h("li", {}, node(l.id, l.name), h("span", { class: "dim" }, ` ${l.kind.replace("_", " ")}${l.provenance === "inferred" ? ", by name only" : ""}`))))) : null;
-  const isolate = state.view && h("button", { type: "button", id: "isolate", title: "Show only this, what uses it and what it uses", "aria-pressed": String(state.view.isolated), onclick: () => {
+  const onMap = state.view?.index.has(d.id);
+  const away = onMap ? [...d.used_by, ...d.uses].filter((l) => !state.view.index.has(l.id)).length : 0;
+  const isolate = onMap && h("button", { type: "button", id: "isolate", title: "Show only this, what uses it and what it uses", "aria-pressed": String(state.view.isolated), onclick: () => {
     state.view.setIsolated(!state.view.isolated);
     isolate.setAttribute("aria-pressed", String(state.view.isolated));
   } }, "Focus");
@@ -270,6 +273,8 @@ async function detailPanel(id) {
       fact("Trunk heat", d.ci.toFixed(2)), fact("Unlanded", d.delta.toFixed(2)),
       fact("Commits", count(d.commits)), fact("Authors", count(d.authors)),
       fact("Last change", d.last_touched ? day(d.last_touched) : "never"), fact("Trend", trend(d.momentum))),
+    state.view && !onMap ? h("p", { class: "dim" }, "Too quiet to have its own dot on a map this large. Its heat is on the file.") : null,
+    away ? h("p", { class: "dim" }, `The map leaves out ${count(away)} of the ${count(d.used_by.length + d.uses.length)} listed here.`) : null,
     d.versions.length ? h("p", {}, `Locked at ${d.versions.join(", ")}`) : null,
     d.in_flight_on.length ? h("p", { class: "note" }, `Being changed on ${d.in_flight_on.join(", ")}`) : null,
     blast ? section("Blast radius", h("p", {}, `A change here could reach ${count(blast)} ${blast === 1 ? "place" : "places"}.`), steps(d.blast_radius)) : null,
@@ -303,6 +308,20 @@ function more(list, few, draw) {
   return [...shown, row];
 }
 
+/** The text of every line, with what the server knows about its parts. */
+function colored({ text, runs }) {
+  const lines = [[]];
+  let at = 0;
+  for (const [length, kind] of runs.length ? runs : [[text.length, "plain"]]) {
+    text.slice(at, at + length).split("\n").forEach((part, i) => {
+      if (i) lines.push([]);
+      if (part) lines.at(-1).push(kind === "plain" ? part : h("span", { class: kind }, part));
+    });
+    at += length;
+  }
+  return lines;
+}
+
 function sourceSection(d) {
   const body = h("div", {});
   const open = async () => {
@@ -313,9 +332,10 @@ function sourceSection(d) {
       const from = whole ? 1 : d.line, to = whole ? Math.min(lines.length, 1500) : d.end;
       const heat = new Array(lines.length + 2).fill(null);
       for (const [a, b, v] of s.spans) for (let i = a; i <= b; i++) heat[i] = v;
+      const code = colored(s);
       body.replaceChildren(h("pre", { class: "source" }, lines.slice(from - 1, to).map((text, i) => {
         const v = heat[from + i];
-        return h("div", {}, h("i", { style: v == null ? {} : { background: heatColor(v) } }), h("span", { class: "no" }, String(from + i)), h("code", {}, text || " "));
+        return h("div", {}, h("i", { style: v == null ? {} : { background: heatColor(v) } }), h("span", { class: "no" }, String(from + i)), h("code", {}, text ? code[from + i - 1] : " "));
       })));
     } catch (e) { body.replaceChildren(failure(e)); }
   };
@@ -423,6 +443,35 @@ async function flowPage() {
       h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["Together", "Commits", "", "File", "File"].map((t, i) => h("th", { scope: "col", class: i < 2 ? "num" : "" }, t)))),
         h("tbody", {}, coupling.slice(0, 30).map((c) => h("tr", {}, h("td", { class: "num" }, `${c.percent}%`), h("td", { class: "num" }, count(c.together)), h("td", {}, h("span", { class: c.linked ? "tag" : "tag warn" }, c.linked ? "linked" : "hidden")), h("td", {}, file(c.a)), h("td", {}, file(c.b)))))))]
       : h("p", { class: "empty" }, "No two files have changed together three times yet.")));
+}
+
+// ---- width of the panel ----
+
+function grip() {
+  const el = $("grip"), usual = 360;
+  let width = usual;
+  try { width = Number(localStorage.getItem("cgraph.panel")) || usual; } catch { /* Storage can be turned off. */ }
+  const most = () => Math.max(usual, innerWidth - 420); // Leave some of the map.
+  const show = () => {
+    const now = Math.round(Math.min(most(), Math.max(280, width)));
+    document.documentElement.style.setProperty("--panel", `${now}px`);
+    el.setAttribute("aria-valuemin", 280); el.setAttribute("aria-valuemax", most()); el.setAttribute("aria-valuenow", now);
+    return now;
+  };
+  const set = (to) => {
+    width = to;
+    width = show();
+    try { localStorage.setItem("cgraph.panel", width); } catch { /* It is only remembered until the page closes. */ }
+  };
+  el.addEventListener("pointerdown", (e) => { el.setPointerCapture(e.pointerId); e.preventDefault(); });
+  el.addEventListener("pointermove", (e) => { if (el.hasPointerCapture(e.pointerId)) set(innerWidth - e.clientX); });
+  el.addEventListener("dblclick", () => set(usual));
+  el.addEventListener("keydown", (e) => {
+    const step = { ArrowLeft: 40, ArrowRight: -40 }[e.key];
+    if (step) { set(width + step); e.preventDefault(); }
+  });
+  addEventListener("resize", show);
+  show();
 }
 
 // ---- search and keys ----

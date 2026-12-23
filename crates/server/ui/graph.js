@@ -135,6 +135,7 @@ const PULSE_SECONDS = 2.4;
 const HOT_SHARE = 0.5;
 // With little going on, half of it is too little to see.
 const HOT_LEAST = 20;
+const PACK_PAUSE = 400; // ms
 
 export class GraphView {
   constructor(gl, labels, { onSelect, onHover }) {
@@ -153,6 +154,8 @@ export class GraphView {
     this.selected = -1;
     this.hovered = -1;
     this.pulses = new Map();
+    this.follow = true; // Whether the camera goes along when the layout changes.
+    this.packing = false; this.packedAt = -Infinity; this.moving = false;
     this.reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.jobs = 0;
     const context = gl.getContext("webgl2", { antialias: false, premultipliedAlpha: true, alpha: false });
@@ -170,8 +173,7 @@ export class GraphView {
   // ---- data ----
 
   setMap(map) {
-    const before = new Map();
-    if (this.map) this.map.nodes.forEach((n, i) => before.set(n.id, [this.x[i], this.y[i]]));
+    const old = this.places();
     const keep = this.selected >= 0 ? this.map.nodes[this.selected].id : null;
     this.map = map;
     this.index = new Map(map.nodes.map((n, i) => [n.id, i]));
@@ -184,22 +186,36 @@ export class GraphView {
     this.uses = map.nodes.map(() => []);
     this.usedBy = map.nodes.map(() => []);
     for (const [s, d] of map.edges) { this.uses[s].push(d); this.usedBy[d].push(s); }
-    this.arrange(before);
+    this.arrange(old);
     this.peak = undefined;
     this.reheat();
   }
 
+  /** Whether only a part of the map is wanted, which then gets a layout of its own. */
+  get partial() { return this.onlyHot || this.isolated; }
+
+  /** Where every node is, in the layout of the whole map and on screen, for the next `arrange`. */
+  places() {
+    const out = new Map();
+    this.map?.nodes.forEach((n, i) => out.set(n.id, { home: [this.home.x[i], this.home.y[i]], now: [this.x[i], this.y[i], this.radius[i]] }));
+    return out;
+  }
+
   /** Decide what is shown, group symbols into cells, and start the layout. */
-  arrange(before = new Map()) {
+  arrange(old = new Map()) {
     const { nodes, edges } = this.map;
     const n = nodes.length;
-    this.x = new Float32Array(n); this.y = new Float32Array(n);
-    this.radius = new Float32Array(n);
+    const places = () => ({ x: new Float32Array(n), y: new Float32Array(n), radius: new Float32Array(n) });
+    this.home = places(); // In the layout of the whole map.
+    this.goal = places(); // Where a node belongs in what is shown now.
+    Object.assign(this, places()); // Where it is drawn, on its way to the goal.
     this.kind = new Uint8Array(n); // 0 not drawn, 1 cell, 2 point, 3 external
     this.cellOf = new Int32Array(n).fill(-1);
     this.cells = [];
+    this.stopPacking(); // It knows nodes by the indices of the previous map.
+    this.inside = new Map();
     this.offsets = new Float32Array(n * 2);
-    this.kept = null; // Its indices are from the previous map.
+    this.kept = this.placed = null; // Their indices are from the previous map.
     nodes.forEach((node, i) => {
       const external = node.kind === "external";
       const isFile = node.kind === "file";
@@ -210,15 +226,14 @@ export class GraphView {
       visit(i);
       inside.sort((a, b) => nodes[b].tokens - nodes[a].tokens || a - b);
       inside.forEach((s, k) => {
-        const r = SPACING * Math.sqrt(k + 0.4), angle = k * 2.399963;
-        this.offsets[2 * s] = r * Math.cos(angle);
-        this.offsets[2 * s + 1] = r * Math.sin(angle);
-        this.radius[s] = Math.min(4.6, 1.5 + Math.sqrt(nodes[s].tokens) / 7);
+        [this.offsets[2 * s], this.offsets[2 * s + 1]] = spiral(k);
+        this.home.radius[s] = Math.min(4.6, 1.5 + Math.sqrt(nodes[s].tokens) / 7);
         this.kind[s] = 2;
         this.cellOf[s] = i;
       });
       this.kind[i] = external ? 3 : 1;
-      this.radius[i] = external ? 3.5 : SPACING * Math.sqrt(inside.length + 0.8) + 4;
+      this.home.radius[i] = external ? 3.5 : cellRadius(inside.length);
+      this.inside.set(i, inside);
       this.cellOf[i] = i;
       this.cells.push(i);
     });
@@ -232,24 +247,27 @@ export class GraphView {
       weights.set(key, (weights.get(key) ?? 0) + 1);
     }
     const links = [...weights].map(([k, w]) => [Math.floor(k / 1e6), k % 1e6, w]);
-    const chain = this.cells.map((c) => {
-      const up = [];
-      for (let p = nodes[c].parent; p != null && up.length < 4; p = nodes[p].parent) up.push(p);
-      return up;
-    });
+    const chain = this.cells.map((c) => this.above(c));
     // Path order along a Hilbert curve: neighbours in the tree start as neighbours here.
     const side = 1 << Math.ceil(Math.log2(Math.max(2, Math.sqrt(this.cells.length))));
     const px = new Float32Array(this.cells.length), py = new Float32Array(this.cells.length);
     let known = 0;
     this.cells.forEach((c, k) => {
-      const old = before.get(nodes[c].id);
-      if (old) { [px[k], py[k]] = old; known++; return; }
+      const was = old.get(nodes[c].id);
+      if (was) { [px[k], py[k]] = was.home; known++; return; }
       const [hx, hy] = hilbert(side, Math.floor((k * side * side) / this.cells.length));
       px[k] = (hx - side / 2) * 60; py[k] = (hy - side / 2) * 60;
     });
     const settled = known > this.cells.length * 0.6;
     this.place(px, py);
-    if (!settled) this.fit(false);
+    if (this.partial) {
+      // Go on from what is on screen. The layout of the part follows.
+      nodes.forEach((node, i) => {
+        const now = old.get(node.id)?.now ?? [this.home.x[i], this.home.y[i], this.home.radius[i]];
+        [this.x[i], this.y[i], this.radius[i]] = now;
+        [this.goal.x[i], this.goal.y[i], this.goal.radius[i]] = now;
+      });
+    } else if (!settled) this.fit(false);
     const id = ++this.jobs;
     this.worker?.terminate();
     this.worker = new Worker(new URL("layout.js", import.meta.url));
@@ -257,10 +275,11 @@ export class GraphView {
     this.worker.onmessage = ({ data }) => {
       if (data.id !== id) return;
       this.place(data.x, data.y);
-      if (!this.touchedCamera) this.fit(false);
+      if (!this.touchedCamera && !this.partial) this.fit(false);
       this.settled = data.done;
+      if (data.done && this.kept) this.pack();
     };
-    const radius = Float32Array.from(this.cells, (c) => this.radius[c]);
+    const radius = Float32Array.from(this.cells, (c) => this.home.radius[c]);
     this.settled = false;
     this.worker.postMessage({ id, radius, chain, links, x: px, y: py, settled });
 
@@ -275,16 +294,109 @@ export class GraphView {
     this.dirty = true;
   }
 
+  /** The directories above a cell, nearest first. */
+  above(c) {
+    const { nodes } = this.map, up = [];
+    for (let p = nodes[c].parent; p != null && up.length < 4; p = nodes[p].parent) up.push(p);
+    return up;
+  }
+
+  /** Take over a layout of the whole map. */
   place(px, py) {
-    this.cells.forEach((c, k) => { this.x[c] = px[k]; this.y[c] = py[k]; });
+    const { x, y } = this.home;
+    this.cells.forEach((c, k) => { x[c] = px[k]; y[c] = py[k]; });
     for (let i = 0; i < this.kind.length; i++) {
       if (this.kind[i] === 2) {
         const c = this.cellOf[i];
-        this.x[i] = this.x[c] + this.offsets[2 * i];
-        this.y[i] = this.y[c] + this.offsets[2 * i + 1];
+        x[i] = x[c] + this.offsets[2 * i];
+        y[i] = y[c] + this.offsets[2 * i + 1];
       }
     }
+    if (!this.partial) for (const key of ["x", "y", "radius"]) { this.goal[key].set(this.home[key]); this[key].set(this.home[key]); }
     this.dirty = true;
+  }
+
+  /**
+   * Lay out just what is kept, close together. It starts from the whole map every time, so the
+   * same part always looks the same and what was left stays left.
+   */
+  pack() {
+    if (this.packing) { this.packAgain = true; return; }
+    this.packing = true;
+    // A replay changes what is hot all the time. Give each layout a moment to be seen.
+    this.packTimer = setTimeout(() => this.packNow(), Math.max(0, this.packedAt + PACK_PAUSE - performance.now()));
+  }
+
+  stopPacking() {
+    clearTimeout(this.packTimer);
+    this.packer?.terminate();
+    this.packing = this.packAgain = false;
+  }
+
+  packNow() {
+    this.packAgain = false;
+    const { edges } = this.map, { kept, home } = this;
+    const cells = this.cells.filter((c) => kept.nodes.has(c));
+    if (!cells.length) { this.packing = false; return; }
+    const members = cells.map((c) => this.inside.get(c).filter((s) => kept.nodes.has(s)));
+    const radius = Float32Array.from(cells, (c, k) => (this.kind[c] === 3 ? home.radius[c] : cellRadius(members[k].length)));
+    const slot = new Map(cells.map((c, k) => [c, k])), weights = new Map();
+    for (const e of this.drawn) {
+      const [s, d] = edges[e];
+      if (!kept.nodes.has(s) || !kept.nodes.has(d) || !this.relevant(s, d)) continue;
+      const a = slot.get(this.cellOf[s]), b = slot.get(this.cellOf[d]);
+      if (a === b) continue;
+      const key = Math.min(a, b) * 1e6 + Math.max(a, b);
+      weights.set(key, (weights.get(key) ?? 0) + 1);
+    }
+    const area = (list) => list.reduce((sum, r) => sum + r * r, 0);
+    const shrink = Math.sqrt(area(radius) / area(this.cells.map((c) => home.radius[c])));
+    this.packer = new Worker(new URL("layout.js", import.meta.url));
+    this.packer.onmessage = ({ data }) => {
+      if (!data.done) return;
+      this.packer.terminate();
+      this.packing = false;
+      this.packedAt = performance.now();
+      const { goal } = this, fresh = [];
+      cells.forEach((c, k) => {
+        goal.x[c] = data.x[k]; goal.y[c] = data.y[k]; goal.radius[c] = radius[k];
+        members[k].forEach((s, at) => {
+          const [dx, dy] = spiral(at);
+          goal.x[s] = data.x[k] + dx; goal.y[s] = data.y[k] + dy; goal.radius[s] = home.radius[s];
+        });
+        for (const i of [c, ...members[k]]) if (this.placed && !this.placed.has(i)) fresh.push(i);
+      });
+      // What was not there before grows in its place instead of flying in from far away.
+      for (const i of fresh) { this.x[i] = goal.x[i]; this.y[i] = goal.y[i]; this.radius[i] = 0; }
+      this.placed = new Set(cells.flatMap((c, k) => [c, ...members[k]]));
+      this.moving = true;
+      if (this.follow) this.aim();
+      if (this.packAgain) this.pack();
+    };
+    this.packer.postMessage({
+      radius, chain: cells.map((c) => this.above(c)), links: [...weights].map(([k, w]) => [Math.floor(k / 1e6), k % 1e6, w]),
+      x: Float32Array.from(cells, (c) => home.x[c] * shrink), y: Float32Array.from(cells, (c) => home.y[c] * shrink), settled: false,
+    });
+  }
+
+  /** One frame of the way to where everything belongs. */
+  move() {
+    let far = 0;
+    for (const key of ["x", "y", "radius"]) {
+      const at = this[key], to = this.goal[key];
+      for (let i = 0; i < at.length; i++) {
+        const d = to[i] - at[i];
+        if (!d) continue;
+        if (this.reduced || Math.abs(d) < 0.05) at[i] = to[i]; else { at[i] += d * 0.14; far++; }
+      }
+    }
+    this.moving = far > 0;
+    this.dirty = true;
+  }
+
+  /** Whether a dependency matters to what is shown. How cold things relate is not about hot code. */
+  relevant(s, d) {
+    return !this.kept?.hot || this.kept.hot.has(s) || (!!this.near && (this.roots.has(s) || this.roots.has(d)));
   }
 
   setTime(time) { this.time = time; this.reheat(); }
@@ -292,22 +404,21 @@ export class GraphView {
   setLens(lens) {
     this.lens = lens;
     this.reheat();
-    if (this.onlyHot && this.selected < 0) this.fit();
+    if (this.onlyHot) this.aim();
   }
   setIsolated(on) {
     this.isolated = on && this.selected >= 0;
     this.keep();
-    if (this.isolated) this.fit(); else if (this.selected >= 0) this.lookAt(this.selected);
+    this.aim();
   }
   setOnlyHot(on) {
     this.onlyHot = on;
     this.keep();
-    if (this.selected < 0) this.fit();
+    this.aim();
   }
   setShow(what, on) {
     this.show[what] = on;
-    const before = new Map(this.cells.map((c) => [this.map.nodes[c].id, [this.x[c], this.y[c]]]));
-    this.arrange(before);
+    this.arrange(this.places());
     this.reheat();
   }
 
@@ -337,8 +448,25 @@ export class GraphView {
 
   /** Work out what is left on the map when only a part of it is wanted. */
   keep() {
+    const before = this.kept?.nodes;
     this.dirty = true;
     this.kept = null;
+    this.choose();
+    const after = this.kept?.nodes;
+    // Coming from the whole map, everything has a place already.
+    if (!after || !before) this.placed = null;
+    if (!after && !before) return;
+    if (after && before?.size === after.size && [...after].every((i) => before.has(i))) return;
+    // What is hidden waits in its place on the whole map, and comes from there when it is back.
+    for (const key of ["x", "y", "radius"]) {
+      const { [key]: home } = this.home, { [key]: goal } = this.goal;
+      for (let i = 0; i < home.length; i++) if (!after?.has(i)) goal[i] = home[i];
+    }
+    this.moving = true;
+    if (after) this.pack(); else this.stopPacking();
+  }
+
+  choose() {
     const around = this.near ? [...this.near].filter(([, d]) => d < 2 || d === 9).map(([i]) => i) : [];
     const withCells = (list) => new Set(list.flatMap((i) => (this.cellOf[i] >= 0 ? [i, this.cellOf[i]] : [i])));
     if (this.isolated) { this.kept = { nodes: withCells(around) }; return; }
@@ -418,9 +546,10 @@ export class GraphView {
       this.roots = new Set(roots);
       for (const r of roots) for (const u of this.uses[r]) if (!this.near.has(u)) this.near.set(u, 9);
     }
-    if (i < 0) this.isolated = false;
+    const ended = i < 0 && this.isolated;
+    if (ended) this.isolated = false;
     this.keep();
-    if (move && i >= 0) { if (this.isolated) this.fit(); else this.lookAt(i); }
+    if (ended || (move && i >= 0)) this.aim();
   }
 
   lookAt(i) {
@@ -432,7 +561,15 @@ export class GraphView {
     this.frameOn(linked.length <= 60 ? [...inside, ...linked] : inside, 70, 3.2);
   }
 
+  /** Point the camera at what matters now, or leave it until that has been laid out. */
+  aim() {
+    this.follow = true;
+    if (this.packing) return;
+    if (this.selected >= 0 && !this.isolated) this.lookAt(this.selected); else this.fit();
+  }
+
   fit(animate = true) {
+    this.follow = true;
     const shown = this.kept ? [...this.kept.nodes].filter((i) => this.kind[i] && this.shown(i)) : [];
     this.frameOn(shown.length ? shown : this.cells, 30, 2.5, animate);
   }
@@ -441,9 +578,9 @@ export class GraphView {
     if (!list.length) return;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const i of list) {
-      const r = this.radius[i];
-      x0 = Math.min(x0, this.x[i] - r); x1 = Math.max(x1, this.x[i] + r);
-      y0 = Math.min(y0, this.y[i] - r); y1 = Math.max(y1, this.y[i] + r);
+      const r = this.goal.radius[i], x = this.goal.x[i], y = this.goal.y[i];
+      x0 = Math.min(x0, x - r); x1 = Math.max(x1, x + r);
+      y0 = Math.min(y0, y - r); y1 = Math.max(y1, y + r);
     }
     const inset = this.inset ?? { left: 0, right: 0, top: 0, bottom: 0 };
     const w = this.width - inset.left - inset.right, h = this.height - inset.top - inset.bottom;
@@ -461,7 +598,7 @@ export class GraphView {
     const c = this.camera, scale = Math.min(12, Math.max(0.03, c.scale * factor)), k = scale / c.scale;
     this.camera = { scale, x: cx - (cx - c.x) * k, y: cy - (cy - c.y) * k };
     this.target = null;
-    this.touchedCamera = true;
+    this.touchedCamera = true; this.follow = false;
     this.dirty = true;
   }
 
@@ -481,7 +618,7 @@ export class GraphView {
 
   shown(i) {
     const born = this.map.nodes[i].born;
-    return (born == null || born <= this.time) && (!this.kept || this.kept.nodes.has(i));
+    return (born == null || born <= this.time) && (!this.kept || this.kept.nodes.has(i)) && (!this.placed || this.placed.has(i));
   }
 
   listen() {
@@ -514,7 +651,7 @@ export class GraphView {
       moved += Math.abs(p[0] - old[0]) + Math.abs(p[1] - old[1]);
       if (moved > 4) {
         this.camera.x += p[0] - old[0]; this.camera.y += p[1] - old[1];
-        this.target = null; this.touchedCamera = true; this.dirty = true;
+        this.target = null; this.touchedCamera = true; this.follow = false; this.dirty = true;
         this.onHover(-1, p);
       }
     });
@@ -539,6 +676,8 @@ export class GraphView {
     const box = this.glCanvas.parentElement.getBoundingClientRect();
     if (!box.width || !box.height) return;
     const first = !this.width;
+    // What is in the middle stays there.
+    if (!first) { this.camera.x += (box.width - this.width) / 2; this.camera.y += (box.height - this.height) / 2; this.target = null; }
     this.ratio = Math.min(devicePixelRatio || 1, 2);
     this.width = box.width; this.height = box.height;
     for (const c of [this.glCanvas, this.labelCanvas]) {
@@ -623,9 +762,7 @@ export class GraphView {
 
     const { edges } = this.map, rows = [];
     const heatOf = (i) => (this.kind[i] === 1 ? 0 : tone((this.ci[i] + this.delta[i]) * exposure));
-    // How two cold dependencies of hot code are related is beside the point there.
-    const relevant = (s, d) => !this.kept?.hot || this.kept.hot.has(s) || (focus && (this.roots.has(s) || this.roots.has(d)));
-    let list = this.drawn.filter((e) => { const [s, d] = edges[e]; return this.shown(s) && this.shown(d) && relevant(s, d); });
+    let list = this.drawn.filter((e) => { const [s, d] = edges[e]; return this.shown(s) && this.shown(d) && this.relevant(s, d); });
     if (list.length > this.edgeBudget) {
       const own = (i) => focus && (this.roots.has(edges[i][0]) || this.roots.has(edges[i][1]));
       list = list
@@ -652,6 +789,7 @@ export class GraphView {
       if (Math.abs(t.scale - c.scale) < t.scale * 0.002 && Math.hypot(t.x - c.x, t.y - c.y) < 0.4) this.target = null;
       this.moved = true;
     }
+    if (this.moving) this.move();
     for (const [i, at] of this.pulses) if (now - at > PULSE_SECONDS * 1000) this.pulses.delete(i);
     const animated = !this.reduced || this.pulses.size;
     if (!this.dirty && !this.moved && !animated) return;
@@ -770,6 +908,13 @@ export class GraphView {
     }
   }
 }
+
+/** Where the k-th symbol of a file sits, and how large that makes the file. */
+function spiral(k) {
+  const r = SPACING * Math.sqrt(k + 0.4), angle = k * 2.399963;
+  return [r * Math.cos(angle), r * Math.sin(angle)];
+}
+const cellRadius = (count) => SPACING * Math.sqrt(count + 0.8) + 4;
 
 function hilbert(side, d) {
   let x = 0, y = 0;

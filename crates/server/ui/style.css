@@ -49,7 +49,11 @@ button.plain { background: none; border-color: transparent; color: var(--ink-2);
 #live.on::before, #live.off::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin: 0 7px 1px 0; background: #0aac23; }
 #live.off::before { background: var(--warn); }
 
-main { display: grid; grid-template-columns: 1fr 360px; min-height: 0; }
+main { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--panel, 360px); min-height: 0; }
+#grip { position: absolute; z-index: 10; top: 0; bottom: 0; right: calc(var(--panel, 360px) - 5px); width: 9px; cursor: col-resize; touch-action: none; }
+#grip::after { content: ""; position: absolute; inset: 0 4px; }
+#grip:hover::after, #grip:active::after, #grip:focus-visible::after { inset-inline: 3px; background: var(--ci); }
+#grip:focus-visible { outline: none; }
 #map { position: relative; overflow: hidden; min-width: 0; }
 #map canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 #labels { touch-action: none; cursor: grab; }
@@ -115,6 +119,12 @@ dd { margin: 0; font-weight: 600; }
 .source { margin: 0; font: 12px/1.55 var(--mono); overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px 0; tab-size: 4; }
 .source div { display: flex; width: max-content; min-width: 100%; }
 .source i { flex: 0 0 4px; }
+.source .comment { color: #958a7f; font-style: italic; }
+.source .keyword { color: #d3a0ea; }
+.source .string { color: #a3cd8b; }
+.source .literal { color: #ecbd76; }
+.source .type { color: #7fcdc8; }
+.source .function { color: #92bdf6; }
 .source .no { flex: 0 0 46px; text-align: right; padding-right: 12px; color: var(--ink-3); user-select: none; }
 
 #page { grid-column: 1 / -1; overflow-y: auto; padding: 34px max(24px, calc((100vw - 1120px) / 2)) 80px; }
@@ -152,6 +162,7 @@ th .tag { margin-left: 8px; }
   #where { display: none; }
   .search { flex: 1; min-width: 0; }
   main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 58fr) minmax(0, 42fr); }
+  #grip { display: none; }
   #page { grid-row: 1 / -1; padding-top: 22px; }
   #panel { border-left: 0; border-top: 1px solid var(--line); }
   #time output, #legend, #controls label:has(input), #controls button.plain { display: none; }

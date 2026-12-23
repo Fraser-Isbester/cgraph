@@ -92,14 +92,44 @@ async function tour(base, name) {
   await page.getByRole("heading", { name: /^Used by/ }).waitFor();
   assert.match(await page.locator("#panel").innerText(), /checkout/);
   assert.match(await page.locator("#panel").innerText(), /ana\/discount/);
+  const still = () => page.waitForFunction(() => { const g = window.cgraph; return !g.packing && !g.moving && !g.target; });
+  // How far apart what is drawn lies, and where everything is.
+  const spread = () => page.evaluate(() => { const g = window.cgraph, at = [...g.kind.keys()].filter((i) => g.kind[i] === 2 && g.shown(i)); const w = (v) => Math.max(...at.map((i) => v[i])) - Math.min(...at.map((i) => v[i])); return Math.hypot(w(g.x), w(g.y)); });
+  const places = () => page.evaluate(() => [...window.cgraph.x, ...window.cgraph.y, ...window.cgraph.radius]);
+  await still();
+  const whole = await places(), wide = await spread();
   await page.getByRole("button", { name: "Focus" }).click();
+  await still();
+  assert.ok(await spread() < wide, "what is left moves together");
   assert.deepEqual(await drawn(), ["checkout", "tax"], "itself and its one caller");
   await page.locator("#panel").getByRole("link", { name: "checkout" }).click();
   await page.getByRole("heading", { name: "checkout", exact: true }).waitFor();
+  await still();
   assert.deepEqual(await drawn(), ["checkout", "tax", "total"], "the focus moves with the selection");
   await page.keyboard.press("o");
+  await still();
   assert.deepEqual(await drawn(), all);
+  assert.deepEqual(await places(), whole, "and back to where it was");
   await page.keyboard.press("o");
+  if (name === "live") {
+    await page.getByRole("button", { name: "Show source" }).click();
+    await page.locator(".source .keyword").first().waitFor();
+    assert.match(await page.locator(".source").innerText(), /def checkout\(items\):\s+\d+\s+return tax\(total\(items\)\)/);
+    assert.deepEqual(await page.locator(".source .function").allInnerTexts(), ["checkout", "tax", "total"]);
+  }
+  const panel = async () => (await page.locator("#panel").boundingBox()).width;
+  const edge = await page.locator("#grip").boundingBox();
+  await page.mouse.move(edge.x + 4, 400);
+  await page.mouse.down();
+  await page.mouse.move(edge.x - 196, 400, { steps: 4 });
+  await page.mouse.up();
+  assert.ok(Math.abs(await panel() - 560) < 6, `the panel is ${await panel()} wide`);
+  await page.reload();
+  await page.getByRole("heading", { name: "checkout", exact: true }).waitFor();
+  assert.ok(Math.abs(await panel() - 560) < 6, "its width is remembered");
+  await page.locator("#grip").dblclick();
+  assert.equal(await panel(), 360);
+  await page.waitForFunction(() => window.cgraph?.settled);
   await page.keyboard.press("Escape");
   await page.locator(".rank li").first().waitFor();
   assert.deepEqual(await drawn(), all);

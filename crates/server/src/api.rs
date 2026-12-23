@@ -15,7 +15,7 @@ use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
 
 const GENERATION: header::HeaderName = header::HeaderName::from_static("x-cgraph-generation");
 const MAX_ROWS: usize = 1_000;
-pub const MAP_NODES: usize = 6_000;
+pub const MAP_NODES: usize = 50_000;
 pub const HISTORY_ROWS: usize = 60;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -106,7 +106,7 @@ async fn overview(State(app): Ctx, Query(p): Query<Params>) -> Reply {
 }
 
 async fn map(State(app): Ctx, Query(p): Query<Params>) -> Reply {
-    answer(app, move |m| Ok(m.map(p.limit.unwrap_or(MAP_NODES).clamp(1, 50_000)))).await
+    answer(app, move |m| Ok(m.map(p.limit.unwrap_or(MAP_NODES).clamp(1, MAP_NODES)))).await
 }
 
 async fn hot(State(app): Ctx, Query(p): Query<Params>) -> Reply {
