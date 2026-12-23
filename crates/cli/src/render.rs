@@ -47,6 +47,15 @@ fn safe(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
 }
 
+fn plural(n: usize, noun: &str) -> String {
+    let ending = match n {
+        1 => "",
+        _ if noun.ends_with('h') => "es",
+        _ => "s",
+    };
+    format!("{n} {noun}{ending}")
+}
+
 fn span(seconds: i64) -> String {
     match seconds {
         s if s < 60 => format!("{s}s"),
@@ -244,8 +253,11 @@ impl Out {
                 r.commit.as_deref().unwrap_or("nothing yet")
             ))?;
             self.line(&format!(
-                "  {} commits on trunk, {} in flight on {} branch tips, {} authors",
-                r.commits_on_trunk, r.commits_in_flight, r.branches, r.authors
+                "  {} on trunk, {} in flight, {}, {}",
+                plural(r.commits_on_trunk, "commit"),
+                r.commits_in_flight,
+                plural(r.branches, "other branch"),
+                plural(r.authors, "author")
             ))?;
         }
         let count = |m: &std::collections::BTreeMap<&str, usize>, keys: &[&str]| {
@@ -330,7 +342,7 @@ impl Out {
         self.line(&format!("  arrivals  {}", line(recent.iter().map(|b| b.arrivals).collect())))
     }
 
-    pub fn detail(&self, d: &Detail, latest: i64) -> Result<()> {
+    pub fn detail(&self, d: &Detail) -> Result<()> {
         if self.json {
             return self.print_json(d);
         }
@@ -340,13 +352,12 @@ impl Out {
             self.line(&format!("  {}:{}-{}", safe(&r.path), r.line, d.end))?;
         }
         self.line(&format!(
-            "  heat {:.2} on trunk, {:.2} on branches; {} commits by {} authors{}",
+            "  heat {:.2} on trunk, {:.2} on branches; {} by {}{}",
             r.ci,
             r.delta,
-            r.commits,
-            r.authors,
-            r.last_touched
-                .map_or(String::new(), |t| format!(", last {} ago", span((latest - t).max(0))))
+            plural(r.commits as usize, "commit"),
+            plural(r.authors as usize, "author"),
+            r.last_touched.map_or(String::new(), |t| format!(", last on {}", date(t)))
         ))?;
         if !d.versions.is_empty() {
             self.line(&format!("  locked at {}", d.versions.join(", ")))?;

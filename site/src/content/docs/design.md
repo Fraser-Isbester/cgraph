@@ -79,6 +79,17 @@ have the same digest whatever path led to them.
 - Postgres connections are not encrypted.
 - Submodules are other repositories: index them as such.
 
+## Speed
+
+Measured on a small cloud machine with a release build:
+
+| Repository | First index | Any question | `verify` |
+| --- | --- | --- | --- |
+| 20,000 small generated commits over 400 files | 6.3 s | 0.2 s | 6.3 s |
+| 120 published releases of Tokio, about 600 files | 7.6 s | 0.2 s | 4.2 s |
+
+After the first index, only new commits are read.
+
 ## Not planned
 
 Runtime tracing, deployment metrics, anything needing a forge's API or webhooks, and the source of

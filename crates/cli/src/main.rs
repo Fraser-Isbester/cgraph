@@ -162,7 +162,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Status { half_life } => out.overview(&model()?.overview(half_life))?,
         Command::Show { symbol, half_life } => {
             let m = model()?;
-            out.detail(&m.detail(m.find(&symbol)?, half_life, 15), m.latest)?;
+            out.detail(&m.detail(m.find(&symbol)?, half_life, 15))?;
         }
         Command::Graph { symbol, depth, uses, limit, format } => {
             let m = model()?;
