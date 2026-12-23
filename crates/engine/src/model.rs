@@ -87,6 +87,8 @@ impl RepoModel {
 pub struct Model {
     pub graph: CodeGraph,
     pub adjacency: Adjacency,
+    /// Contained nodes, by container.
+    pub children: Vec<Vec<NodeIx>>,
     pub repos: Vec<RepoModel>,
     pub events: Vec<Event>,
     /// Nodes that exist only on unlanded branches.
@@ -150,7 +152,13 @@ impl Model {
             .max()
             .unwrap_or(0);
         let adjacency = Adjacency::new(graph.nodes.len(), &graph.edges);
-        Ok(Model { graph, adjacency, repos, events, pending, latest })
+        let mut children = vec![Vec::new(); graph.nodes.len()];
+        for (i, n) in graph.nodes.iter().enumerate() {
+            if let Some(p) = n.parent {
+                children[p as usize].push(i as NodeIx);
+            }
+        }
+        Ok(Model { graph, adjacency, children, repos, events, pending, latest })
     }
 
     /// Heat of each node by itself, as of a moment. Later events have not happened yet.

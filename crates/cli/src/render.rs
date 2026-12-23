@@ -1,0 +1,615 @@
+//! Terminal output. JSON output is the view types as they are.
+
+use crate::args::date;
+use anyhow::Result;
+use cgraph_engine::index::Report;
+use cgraph_engine::model::{DAY, Model};
+use cgraph_engine::verify::Check;
+use cgraph_engine::views::*;
+use serde::Serialize;
+use std::io::{IsTerminal, Write, stdout};
+
+pub struct Out {
+    json: bool,
+    color: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Right,
+}
+use Align::{Left, Right};
+
+const DIM: &str = "2";
+const BOLD: &str = "1";
+const RED: &str = "31";
+const GREEN: &str = "32";
+const CYAN: &str = "36";
+/// Coolest to hottest, 256-colour.
+const EMBER: [&str; 6] = ["38;5;240", "38;5;130", "38;5;166", "38;5;202", "38;5;208", "38;5;220"];
+
+fn width(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Keep the end, which is the informative part of a path.
+fn clip(text: &str, max: usize) -> String {
+    let n = width(text);
+    if n <= max {
+        return text.to_string();
+    }
+    format!("…{}", text.chars().skip(n - max + 1).collect::<String>())
+}
+
+/// Commit subjects and branch names come from strangers. Keep them from driving the terminal.
+fn safe(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+}
+
+fn span(seconds: i64) -> String {
+    match seconds {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 2 * DAY => format!("{}h", s / 3600),
+        s if s < 90 * DAY => format!("{}d", s / DAY),
+        s if s < 730 * DAY => format!("{}mo", s / (30 * DAY)),
+        s => format!("{}y", s / (365 * DAY)),
+    }
+}
+
+impl Out {
+    pub fn new(json: bool) -> Out {
+        let color = stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        Out { json, color }
+    }
+
+    fn paint(&self, style: &str, text: &str) -> String {
+        if self.color { format!("\x1b[{style}m{text}\x1b[0m") } else { text.to_string() }
+    }
+
+    fn print_json(&self, value: &impl Serialize) -> Result<()> {
+        writeln!(stdout().lock(), "{}", serde_json::to_string_pretty(value)?)?;
+        Ok(())
+    }
+
+    fn line(&self, text: &str) -> Result<()> {
+        writeln!(stdout().lock(), "{text}")?;
+        Ok(())
+    }
+
+    /// Columns sized to their content. The last one is never padded.
+    fn table(&self, columns: &[(&str, Align)], rows: &[Vec<(String, &str)>]) -> Result<()> {
+        let widths: Vec<usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| {
+                rows.iter().map(|r| width(&r[i].0)).chain([width(name)]).max().unwrap_or(0)
+            })
+            .collect();
+        let cell = |i: usize, text: &str, style: &str| {
+            let pad = " ".repeat(widths[i].saturating_sub(width(text)));
+            let text = if style.is_empty() { text.to_string() } else { self.paint(style, text) };
+            match columns[i].1 {
+                Right => format!("{pad}{text}"),
+                Left if i + 1 == columns.len() => text,
+                Left => format!("{text}{pad}"),
+            }
+        };
+        let mut out = stdout().lock();
+        let head: Vec<String> =
+            columns.iter().enumerate().map(|(i, (name, _))| cell(i, name, DIM)).collect();
+        writeln!(out, "{}", head.join("  "))?;
+        for r in rows {
+            let cells: Vec<String> =
+                r.iter().enumerate().map(|(i, (t, s))| cell(i, t, s)).collect();
+            writeln!(out, "{}", cells.join("  "))?;
+        }
+        Ok(())
+    }
+
+    fn heat_bar(&self, value: f64, max: f64) -> (String, &'static str) {
+        const BLOCKS: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+        let share = if max > 0.0 { (value / max).clamp(0.0, 1.0) } else { 0.0 };
+        let eighths = ((share * 64.0).round() as usize).max(1);
+        let mut bar = "█".repeat(eighths / 8);
+        if !eighths.is_multiple_of(8) {
+            bar.push(BLOCKS[eighths % 8 - 1]);
+        }
+        (bar, EMBER[((share * 5.0).round() as usize).min(5)])
+    }
+
+    pub fn reports(&self, reports: &[Report], store: &str) -> Result<()> {
+        if self.json {
+            let rows: Vec<_> = reports
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "name": r.name, "trunk": r.trunk_name, "branches": r.branches,
+                        "new_commits": r.new_commits, "pruned_commits": r.pruned_commits,
+                        "total_commits": r.total_commits, "changed_files": r.changed_files,
+                        "removed_files": r.removed_files, "unchanged": r.unchanged,
+                        "shallow": r.shallow, "seconds": r.elapsed.as_secs_f64(),
+                    })
+                })
+                .collect();
+            return self.print_json(&rows);
+        }
+        for r in reports {
+            let name = self.paint(BOLD, &r.name);
+            let took = format!("{:.1}s", r.elapsed.as_secs_f64());
+            if r.unchanged {
+                self.line(&format!("{name}: already up to date ({} commits)", r.total_commits))?;
+            } else {
+                let mut parts = vec![format!("{} new commits", r.new_commits)];
+                if r.pruned_commits > 0 {
+                    parts.push(format!("{} dropped", r.pruned_commits));
+                }
+                parts.push(format!("{} files changed on {}", r.changed_files, safe(&r.trunk_name)));
+                parts.push(format!("{} branch tips", r.branches));
+                self.line(&format!("{name}: {} in {took}", parts.join(", ")))?;
+            }
+            if r.shallow {
+                self.line(
+                    "  shallow clone: history before its edge is unknown (`git fetch --unshallow`)",
+                )?;
+            }
+        }
+        // A URL may carry a password.
+        if !cgraph_store::is_postgres(store) {
+            self.line(&self.paint(DIM, &format!("index: {store}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn hot(&self, rows: &[HotRow], q: &HotQuery, as_of: i64) -> Result<()> {
+        if self.json {
+            return self.print_json(&rows);
+        }
+        if rows.is_empty() {
+            return self.line("nothing here has been touched");
+        }
+        let max = rows.iter().map(|r| r.score).fold(0.0, f64::max);
+        let several = rows.iter().any(|r| r.repo != rows[0].repo);
+        let table: Vec<Vec<(String, &str)>> = rows
+            .iter()
+            .map(|r| {
+                let trend = match r.momentum {
+                    Some(m) if m >= 1.5 => ("↑", RED),
+                    Some(m) if m <= 0.67 => ("↓", CYAN),
+                    _ => ("·", DIM),
+                };
+                let place = if several { format!("{}:{}", r.repo, r.path) } else { r.path.clone() };
+                let place = if r.line > 0 && q.level == Level::Symbol {
+                    format!("{place}:{}", r.line)
+                } else {
+                    place
+                };
+                let new = if r.pending { " (new)" } else { "" };
+                vec![
+                    self.heat_bar(r.score, max),
+                    (format!("{:.2}", r.score), ""),
+                    (trend.0.to_string(), trend.1),
+                    (format!("{:.2}", r.ci), ""),
+                    (if r.delta > 0.0 { format!("+{:.2}", r.delta) } else { "·".into() }, CYAN),
+                    (r.commits.to_string(), ""),
+                    (r.authors.to_string(), ""),
+                    (r.dependents.to_string(), ""),
+                    (r.last_touched.map_or("-".into(), |t| span((as_of - t).max(0))), ""),
+                    (clip(&format!("{}{new}", safe(&r.name)), 48), BOLD),
+                    (
+                        if q.level == Level::Directory {
+                            String::new()
+                        } else {
+                            clip(&safe(&place), 60)
+                        },
+                        DIM,
+                    ),
+                ]
+            })
+            .collect();
+        self.table(
+            &[
+                ("heat", Left),
+                ("", Right),
+                ("", Left),
+                ("ci", Right),
+                ("+dev", Right),
+                ("commits", Right),
+                ("authors", Right),
+                ("users", Right),
+                ("age", Right),
+                ("name", Left),
+                ("", Left),
+            ],
+            &table,
+        )?;
+        let note = format!(
+            "as of {}, half-life {}. ↑ heating up, ↓ cooling down",
+            date(as_of),
+            span(i64::from(q.half_life))
+        );
+        self.line(&self.paint(DIM, &note))
+    }
+
+    pub fn overview(&self, o: &Overview) -> Result<()> {
+        if self.json {
+            return self.print_json(o);
+        }
+        for r in &o.generated_from {
+            self.line(&format!(
+                "{}  trunk {} at {}",
+                self.paint(BOLD, &r.name),
+                safe(&r.trunk),
+                r.commit.as_deref().unwrap_or("nothing yet")
+            ))?;
+            self.line(&format!(
+                "  {} commits on trunk, {} in flight on {} branch tips, {} authors",
+                r.commits_on_trunk, r.commits_in_flight, r.branches, r.authors
+            ))?;
+        }
+        let count = |m: &std::collections::BTreeMap<&str, usize>, keys: &[&str]| {
+            keys.iter()
+                .filter_map(|k| {
+                    m.get(k).map(|n| format!("{n} {k}{}", if *n == 1 { "" } else { "s" }))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let kinds = ["file", "type", "interface", "function", "method", "external"];
+        self.line(&format!("\n{}", self.paint(BOLD, "Structure")))?;
+        self.line(&format!("  {}", count(&o.nodes, &kinds)))?;
+        let sources: Vec<String> = o.provenance.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        self.line(&format!("  dependency edges by evidence: {}", sources.join(", ")))?;
+        let f = &o.focus;
+        self.line(&format!("\n{}", self.paint(BOLD, "Focus")))?;
+        self.line(&format!(
+            "  half of all activity is in {} of {} symbols; {} have gone cold",
+            f.half_of_heat_in, f.symbols, f.cold
+        ))?;
+        self.line(&format!("  heat {:.1} on trunk, {:.1} only on branches", f.ci, f.delta))?;
+        self.flow_lines(o)
+    }
+
+    fn flow_lines(&self, o: &Overview) -> Result<()> {
+        let f = &o.flow;
+        self.line(&format!("\n{}", self.paint(BOLD, "Flow")))?;
+        self.line(&format!(
+            "  {:.1} arrivals on trunk per week: {} merges, {} matched by content, {} direct",
+            f.arrivals_per_week, f.merges, f.by_content, f.direct
+        ))?;
+        match (f.cycle_p50, f.cycle_p90) {
+            (Some(a), Some(b)) => self.line(&format!(
+                "  first commit to trunk: median {}, 90th percentile {} (evidence for {:.0}% of arrivals)",
+                span(a),
+                span(b),
+                f.cycle_coverage * 100.0
+            ))?,
+            _ => self.line("  first commit to trunk: git holds no evidence")?,
+        }
+        let r = &o.reverts;
+        self.line(&format!(
+            "  {} reverts ({:.1}% of commits), {} reapplied, {} partial",
+            r.exact,
+            r.rate * 100.0,
+            r.reapplied,
+            r.partial
+        ))?;
+        let b = &o.branches;
+        self.line(&format!(
+            "  branches: {} active, {} stale, {} landed",
+            b.active, b.stale, b.landed
+        ))
+    }
+
+    pub fn flow(&self, m: &Model) -> Result<()> {
+        let o = m.overview(DEFAULT_HALF_LIFE);
+        if self.json {
+            return self.print_json(&serde_json::json!({
+                "flow": o.flow, "reverts": o.reverts, "branches": o.branches,
+                "timeline": m.timeline(),
+            }));
+        }
+        self.flow_lines(&o)?;
+        let t = m.timeline();
+        let recent = &t.buckets[t.buckets.len().saturating_sub(60)..];
+        let line = |values: Vec<u32>| {
+            let max = values.iter().copied().max().unwrap_or(0).max(1);
+            let level = |v: u32| if v == 0 { ' ' } else { LEVELS[(v * 7 / max) as usize] };
+            values.into_iter().map(level).collect::<String>()
+        };
+        const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        self.line(&format!(
+            "\n{} (last {}, one column per {})",
+            self.paint(BOLD, "Activity"),
+            span(t.step * recent.len() as i64),
+            span(t.step)
+        ))?;
+        self.line(&format!("  trunk     {}", line(recent.iter().map(|b| b.ci).collect())))?;
+        self.line(&format!("  branches  {}", line(recent.iter().map(|b| b.delta).collect())))?;
+        self.line(&format!("  arrivals  {}", line(recent.iter().map(|b| b.arrivals).collect())))
+    }
+
+    pub fn detail(&self, d: &Detail, latest: i64) -> Result<()> {
+        if self.json {
+            return self.print_json(d);
+        }
+        let r = &d.row;
+        self.line(&format!("{} {}", self.paint(DIM, r.kind), self.paint(BOLD, &safe(&r.id))))?;
+        if r.line > 0 && r.kind != "file" {
+            self.line(&format!("  {}:{}-{}", safe(&r.path), r.line, d.end))?;
+        }
+        self.line(&format!(
+            "  heat {:.2} on trunk, {:.2} on branches; {} commits by {} authors{}",
+            r.ci,
+            r.delta,
+            r.commits,
+            r.authors,
+            r.last_touched
+                .map_or(String::new(), |t| format!(", last {} ago", span((latest - t).max(0))))
+        ))?;
+        if !d.versions.is_empty() {
+            self.line(&format!("  locked at {}", d.versions.join(", ")))?;
+        }
+        if !d.in_flight_on.is_empty() {
+            let on = safe(&d.in_flight_on.join(", "));
+            self.line(&self.paint(CYAN, &format!("  being changed on {on}")))?;
+        }
+        let total: u32 = d.blast_radius.iter().sum();
+        if total > 0 {
+            let steps: Vec<String> = d.blast_radius.iter().map(u32::to_string).collect();
+            self.line(&format!("  blast radius {total} ({} by distance)", steps.join(" + ")))?;
+        }
+        for (title, links) in [("Used by", &d.used_by), ("Uses", &d.uses)] {
+            if links.is_empty() {
+                continue;
+            }
+            self.line(&format!("\n{}", self.paint(BOLD, title)))?;
+            for l in links.iter().take(12) {
+                let how = if l.provenance == "syntax" {
+                    l.kind.to_string()
+                } else {
+                    format!("{}, {}", l.kind, l.provenance)
+                };
+                self.line(&format!("  {}  {}", safe(&l.id), self.paint(DIM, &how)))?;
+            }
+            if links.len() > 12 {
+                self.line(&self.paint(DIM, &format!("  and {} more", links.len() - 12)))?;
+            }
+        }
+        if !d.history.is_empty() {
+            self.line(&format!("\n{}", self.paint(BOLD, "History")))?;
+            for h in &d.history {
+                let mark = if h.dev { self.paint(CYAN, "branch ") } else { "trunk  ".into() };
+                self.line(&format!(
+                    "  {}  {mark}{:<8} {}  {}",
+                    h.commit.oid,
+                    h.verb,
+                    safe(&h.commit.subject),
+                    self.paint(
+                        DIM,
+                        &format!("{}, {}", safe(&h.commit.author), date(h.commit.time))
+                    )
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn neighborhood(&self, n: &Neighborhood) -> Result<()> {
+        if self.json {
+            return self.print_json(n);
+        }
+        self.line(&self.paint(BOLD, &safe(&n.root)))?;
+        let mut distance = 0;
+        for r in n.nodes.iter().filter(|r| r.distance > 0) {
+            if r.distance != distance {
+                distance = r.distance;
+                let what = if n.direction == "dependents" { "uses it" } else { "is used by it" };
+                let title = match distance {
+                    1 => format!("{what} directly"),
+                    d => format!("{what} at {d} steps"),
+                };
+                self.line(&self.paint(DIM, &format!("  {title}")))?;
+            }
+            self.line(&format!("    {}  {}", safe(&r.id), self.paint(DIM, r.kind)))?;
+        }
+        if distance == 0 {
+            self.line("  nothing found")?;
+        }
+        if n.omitted > 0 {
+            self.line(&self.paint(DIM, &format!("  {} more left out (raise --limit)", n.omitted)))?;
+        }
+        Ok(())
+    }
+
+    pub fn dot(&self, n: &Neighborhood) -> Result<()> {
+        let quote = |s: &str| format!("\"{}\"", safe(s).replace('\\', "\\\\").replace('"', "\\\""));
+        self.line("digraph cgraph {\n  rankdir=LR;\n  node [shape=box, fontname=\"monospace\"];")?;
+        for r in &n.nodes {
+            let bold = if r.distance == 0 { ", style=bold" } else { "" };
+            self.line(&format!("  {} [label={}{bold}];", quote(&r.id), quote(&r.name)))?;
+        }
+        for e in &n.edges {
+            let style = if e.provenance == "inferred" { ", style=dashed" } else { "" };
+            self.line(&format!(
+                "  {} -> {} [label={}{style}];",
+                quote(&e.from),
+                quote(&e.to),
+                quote(e.kind)
+            ))?;
+        }
+        self.line("}")
+    }
+
+    pub fn mermaid(&self, n: &Neighborhood) -> Result<()> {
+        let ix = |id: &str| n.nodes.iter().position(|r| r.id == id).unwrap_or(0);
+        self.line("graph LR")?;
+        for (i, r) in n.nodes.iter().enumerate() {
+            let name =
+                safe(&r.name).replace('"', "#quot;").replace('<', "#lt;").replace('>', "#gt;");
+            self.line(&format!("  n{i}[\"{name}\"]"))?;
+        }
+        for e in &n.edges {
+            let arrow = if e.provenance == "inferred" { "-.->" } else { "-->" };
+            self.line(&format!("  n{} {arrow}|{}| n{}", ix(&e.from), e.kind, ix(&e.to)))?;
+        }
+        Ok(())
+    }
+
+    pub fn contention(&self, c: &Contention, limit: usize) -> Result<()> {
+        if self.json {
+            return self.print_json(c);
+        }
+        let active: Vec<&BranchRow> = c.branches.iter().filter(|b| b.state == "active").collect();
+        if active.is_empty() {
+            return self.line("no branch has work that is not on trunk");
+        }
+        let rows: Vec<Vec<(String, &str)>> = active
+            .iter()
+            .take(limit)
+            .map(|b| {
+                vec![
+                    (clip(&safe(&b.name), 48), BOLD),
+                    (b.ahead.to_string(), ""),
+                    (b.symbols.to_string(), ""),
+                    (b.contended.to_string(), if b.contended > 0 { RED } else { DIM }),
+                    (safe(&b.last.author), DIM),
+                ]
+            })
+            .collect();
+        self.table(
+            &[
+                ("branch", Left),
+                ("ahead", Right),
+                ("symbols", Right),
+                ("contended", Right),
+                ("", Left),
+            ],
+            &rows,
+        )?;
+        if !c.overlaps.is_empty() {
+            self.line(&format!("\n{}", self.paint(BOLD, "Changed on several branches")))?;
+        }
+        for o in c.overlaps.iter().take(limit) {
+            self.line(&format!(
+                "  {}  {}",
+                safe(&o.id),
+                self.paint(DIM, &safe(&o.branches.join(" | ")))
+            ))?;
+        }
+        if !c.crossings.is_empty() {
+            self.line(&format!(
+                "\n{}",
+                self.paint(BOLD, "Changed on one branch, used by another's changes")
+            ))?;
+        }
+        for x in c.crossings.iter().take(limit) {
+            self.line(&format!(
+                "  {} {} is used by {} {}",
+                safe(&x.callee),
+                self.paint(DIM, &format!("({})", safe(&x.changed_on))),
+                safe(&x.caller),
+                self.paint(DIM, &format!("({})", safe(&x.used_on)))
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn reverts(&self, rows: &[RevertRow]) -> Result<()> {
+        if self.json {
+            return self.print_json(&rows);
+        }
+        if rows.is_empty() {
+            return self.line("nothing on trunk has been undone");
+        }
+        for r in rows {
+            let style = if r.kind == "revert" { RED } else { DIM };
+            self.line(&format!(
+                "{}  {}  {}  {}",
+                date(r.by.time),
+                self.paint(style, &format!("{:<7}", r.kind)),
+                r.by.oid,
+                safe(&r.by.subject)
+            ))?;
+            if let (Some(of), Some(after)) = (&r.of, r.after) {
+                self.line(&self.paint(
+                    DIM,
+                    &format!(
+                        "            undoes {} after {}: {}",
+                        of.oid,
+                        span(after),
+                        safe(&of.subject)
+                    ),
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn coupling(&self, rows: &[CouplingRow]) -> Result<()> {
+        if self.json {
+            return self.print_json(&rows);
+        }
+        if rows.is_empty() {
+            return self.line("no two files have changed together often enough to say");
+        }
+        let table: Vec<Vec<(String, &str)>> = rows
+            .iter()
+            .map(|r| {
+                vec![
+                    (format!("{}%", r.percent), BOLD),
+                    (r.together.to_string(), ""),
+                    if r.linked { ("linked".into(), DIM) } else { ("hidden".into(), RED) },
+                    (clip(&safe(&r.a), 60), ""),
+                    (clip(&safe(&r.b), 60), ""),
+                ]
+            })
+            .collect();
+        self.table(
+            &[("together", Right), ("commits", Right), ("", Left), ("", Left), ("", Left)],
+            &table,
+        )
+    }
+
+    pub fn checks(&self, checks: &[Check]) -> Result<()> {
+        if self.json {
+            let rows: Vec<_> = checks
+                .iter()
+                .map(|c| {
+                    serde_json::json!({ "name": c.name, "passed": c.passed(), "detail": c.detail,
+                        "problems": c.problems })
+                })
+                .collect();
+            return self.print_json(&rows);
+        }
+        for c in checks {
+            let mark = if c.passed() { self.paint(GREEN, "ok  ") } else { self.paint(RED, "FAIL") };
+            let detail = if c.passed() { self.paint(DIM, &c.detail) } else { String::new() };
+            self.line(&format!("{mark}  {}  {detail}", c.name))?;
+            for p in c.problems.iter().take(10) {
+                self.line(&format!("      {}", safe(p)))?;
+            }
+            if c.problems.len() > 10 {
+                self.line(&format!("      and {} more", c.problems.len() - 10))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_escapes_are_defused() {
+        assert_eq!(safe("a\x1b[2Jb\nc"), "a\u{fffd}[2Jb\u{fffd}c");
+    }
+
+    #[test]
+    fn clipping_counts_characters() {
+        assert_eq!(clip("héllo", 5), "héllo");
+        assert_eq!(clip("héllo", 3), "…lo");
+    }
+}

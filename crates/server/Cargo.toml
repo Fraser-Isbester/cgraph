@@ -1,0 +1,27 @@
+[package]
+name = "cgraph-server"
+description = "Read-only HTTP view of a cgraph store, with an embedded UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+include = ["src", "ui", "Cargo.toml"]
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+cgraph-core.workspace = true
+cgraph-engine.workspace = true
+cgraph-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+git2 = { version = "0.21", default-features = false }
+tempfile = "3"
+
+[lints]
+workspace = true

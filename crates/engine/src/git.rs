@@ -138,3 +138,16 @@ pub fn check_supported(repo: &Repository) -> Result<()> {
     }
     Ok(())
 }
+
+/// A file as it is at `commit`. `None` when the repository, file or text is not available,
+/// which is normal for a store that has been copied to another machine.
+pub fn read_file(location: &Path, commit: Oid, path: &str) -> Option<String> {
+    let repo = Repository::open(location).ok()?;
+    let tree = repo.find_commit(raw(commit)).ok()?.tree().ok()?;
+    let entry = tree.get_path(Path::new(path)).ok()?;
+    let blob = repo.find_blob(entry.id()).ok()?;
+    if blob.is_binary() || blob.size() > cgraph_lang::outline::MAX_SOURCE_BYTES {
+        return None;
+    }
+    String::from_utf8(blob.content().to_vec()).ok()
+}

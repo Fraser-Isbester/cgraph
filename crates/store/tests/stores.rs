@@ -19,7 +19,7 @@ fn commit(n: u8, parents: &[u8], changes: Vec<Change>) -> Commit {
         author_time: -5,
         commit_time: 1 << 40,
         subject: "多字节 \\ subject".into(),
-        patch: (n % 2 == 0).then_some(u128::MAX - u128::from(n)),
+        patch: n.is_multiple_of(2).then_some(u128::MAX - u128::from(n)),
         boundary: n == 1,
         changes,
     }

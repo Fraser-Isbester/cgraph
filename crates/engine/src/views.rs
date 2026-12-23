@@ -858,11 +858,11 @@ const MAX_BLAST_DEPTH: u32 = 8;
 impl Model {
     /// All descendants of a node, itself included.
     fn subtree(&self, root: NodeIx) -> HashSet<NodeIx> {
-        let mut out = HashSet::from([root]);
-        for (i, n) in self.graph.nodes.iter().enumerate().skip(root as usize) {
-            if n.parent.is_some_and(|p| out.contains(&p)) {
-                out.insert(i as NodeIx);
-            }
+        let mut out = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            out.insert(n);
+            stack.extend(&self.children[n as usize]);
         }
         out
     }
@@ -945,14 +945,7 @@ impl Model {
                 pending: self.pending.contains(&m),
             }
         };
-        let mut children: Vec<HotRow> = self
-            .graph
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.parent == Some(n))
-            .map(|(i, _)| row(i as NodeIx))
-            .collect();
+        let mut children: Vec<HotRow> = self.children[n as usize].iter().map(|&c| row(c)).collect();
         children.sort_by(|a, b| b.dev.total_cmp(&a.dev).then_with(|| a.line.cmp(&b.line)));
 
         let (mut uses, mut used_by) = (BTreeMap::new(), BTreeMap::new());
@@ -1268,5 +1261,42 @@ impl Model {
             latest: self.latest,
             omitted: self.graph.nodes.len() - new_ix.len(),
         }
+    }
+}
+
+// ---- source ----
+
+/// A file's text with the symbols that cover it, for a heat-annotated reading view.
+#[derive(Clone, Debug, Serialize)]
+pub struct Source {
+    pub path: String,
+    pub text: String,
+    /// `[first line, last line, heat]`, outermost first.
+    pub spans: Vec<(u32, u32, f64)>,
+}
+
+impl Model {
+    /// The file holding `n`, read from git at the indexed commit. `None` when it is not a
+    /// file, or the repository is not reachable from here.
+    pub fn source(&self, mut n: NodeIx, half_life: u32) -> Option<Source> {
+        while self.graph.node(n).kind != NodeKind::File {
+            n = self.graph.node(n).parent?;
+        }
+        let file = self.graph.node(n);
+        let repo = &self.repos.iter().find(|r| r.repo.name == file.repo)?.repo;
+        let location = std::path::Path::new(&repo.location);
+        let text = crate::git::read_file(location, repo.trunk?, &file.path)?;
+        let heat = self.heat(self.latest, half_life);
+        let mut inside: Vec<NodeIx> = self.subtree(n).into_iter().filter(|x| *x != n).collect();
+        inside.sort_unstable();
+        let spans = inside
+            .iter()
+            .filter(|x| self.graph.node(**x).start > 0)
+            .map(|&x| {
+                let node = self.graph.node(x);
+                (node.start, node.end, round(to_f64(heat[x as usize].dev())))
+            })
+            .collect();
+        Some(Source { path: file.path.clone(), text, spans })
     }
 }
