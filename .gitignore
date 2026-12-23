@@ -26,3 +26,5 @@ rustc-ice-*.txt
 node_modules
 dist
 .astro
+/site/public/demo
+/e2e/shots

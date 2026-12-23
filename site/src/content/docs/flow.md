@@ -1,0 +1,38 @@
+---
+title: Flow and contention
+description: Cycle time, throughput, collisions and coupling, and what each leaves out.
+---
+
+## Arrivals
+
+An arrival is one step on trunk's first-parent line: a merge, a squash or rebase recognised by
+content, or a direct commit.
+
+**Cycle time** runs from when the earliest commit of the arriving work was authored to when it
+reached trunk. It is measured for merges and for recognised squashes. For a direct commit there is
+nothing to measure, so it is left out and not counted as zero.
+
+Because of that, cycle time always comes with its **coverage**: the share of arrivals it is based
+on. A team that squashes and deletes branches will see a low number there, and should not lean on
+the median. cgraph could ask the forge, and does not: git is the only source. To raise coverage, keep merged branches
+until the next fetch without `--prune`, or merge with merge commits.
+
+Work that never touched git, such as time in review before the first push, is not in here.
+
+## Contention
+
+Two branches contend when both structurally change the same symbol and neither has landed. Git
+would find some of these as merge conflicts later; it would miss two edits to different lines of
+one function.
+
+A **crossing** is the quieter case: one branch changes a function, and another changes code that
+uses it. Both merge cleanly and may still be wrong together.
+
+Branches stacked on each other do not contend over the commits they share. Branches whose last
+commit is more than 90 days before the newest one are stale and left out.
+
+## Coupling
+
+Two files are coupled when at least three commits changed both. The percentage is the share of the
+less often changed file's commits that also changed the other. Commits over more than 25 files are
+skipped, since they say nothing about pairs. A **hidden** pair has no import or call between them.

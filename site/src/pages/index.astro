@@ -1,0 +1,174 @@
+---
+import "../styles/landing.css";
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const repo = "https://github.com/Fraser-Isbester/cgraph";
+const title = "cgraph: see where a codebase is alive";
+const description =
+  "cgraph reads git history, works out which functions and types each commit really changed, and maps them as a live graph. No forge API, no network, one binary.";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={new URL(`${base}map.jpg`, Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#100e0d" />
+    <link rel="icon" href={`${base}favicon.svg`} />
+    <link rel="canonical" href={new URL(base, Astro.site)} />
+  </head>
+  <body>
+    <header>
+      <a class="brand" href={base}><img src={`${base}favicon.svg`} alt="" width="26" height="26" />cgraph</a>
+      <nav>
+        <a href={`${base}start/`}>Docs</a>
+        <a href={`${base}demo/`}>Demo</a>
+        <a href={repo}>GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="stage" id="stage" aria-hidden="true" data-demo={`${base}demo/`}>
+          <canvas id="gl"></canvas><canvas id="labels"></canvas>
+        </div>
+        <div class="pitch">
+          <h1>See where a codebase is alive</h1>
+          <p>
+            cgraph reads git history, works out which functions and types each commit really
+            changed, and maps them as one graph you can watch, replay and question.
+          </p>
+          <pre class="install"><code>curl -fsSL https://raw.githubusercontent.com/Fraser-Isbester/cgraph/main/scripts/install.sh | sh
+cgraph serve</code></pre>
+          <p class="actions">
+            <a class="button" href={`${base}demo/`}>Explore the demo</a>
+            <a href={`${base}start/`}>Get started</a>
+          </p>
+        </div>
+        <p class="caption">cgraph’s own history, replaying in cgraph’s own renderer. <output id="when"></output></p>
+      </section>
+
+      <section class="split">
+        <div>
+          <h2>Lines changed is noise</h2>
+          <p>
+            A formatter run touches every file and changes nothing. cgraph compares syntax trees, so
+            reformatting, comments, renames and moves carry no heat. A one-line fix to the function
+            everyone calls does.
+          </p>
+          <p><a href={`${base}content/`}>What counts as a change</a></p>
+        </div>
+        <figure>
+          <table>
+            <thead><tr><th scope="col">Commit</th><th scope="col">git diff</th><th scope="col">cgraph</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Run the formatter</th><td>every line</td><td>nothing</td></tr>
+              <tr><th scope="row">Rename a function</th><td>one line per use</td><td>a rename, history kept</td></tr>
+              <tr><th scope="row">Move a class to a new file</th><td>a deletion and an addition</td><td>a move, history kept</td></tr>
+              <tr><th scope="row">Fix one branch of <code>parse</code></th><td>one line</td><td><strong><code>parse</code> changed</strong></td></tr>
+              <tr><th scope="row">Put last week’s code back</th><td>some lines</td><td>a revert, whatever the message says</td></tr>
+            </tbody>
+          </table>
+        </figure>
+      </section>
+
+      <section class="fused">
+        <div class="words">
+          <h2>Several repositories, one map</h2>
+          <p>
+            Index them together and imports become edges across repository boundaries. Here Flask, Werkzeug,
+            Jinja and Click share one graph: the ones being worked on glow, and the lines run to what depends on them.
+          </p>
+          <p><a href={`${base}fused/`}>Fuse your repositories</a></p>
+        </div>
+        <img src={`${base}map.jpg`} width="2880" height="1800" loading="lazy"
+          alt="The cgraph map of four Python projects. Click and Werkzeug are lit in orange, Flask and Jinja are mostly dark." />
+        <p class="note">History rebuilt from the projects’ published releases, one commit per release.</p>
+      </section>
+
+      <section class="questions">
+        <h2>What it answers</h2>
+        <dl>
+          <div><dt>What is hot, and what went cold?</dt><dd>Recent change fades with a half-life you choose. Rank symbols, files or directories, on trunk, on branches, or weighted by how much depends on them.</dd></div>
+          <div><dt>Who is about to collide?</dt><dd>Branches changing the same function are listed before anyone opens a merge, along with branches that change something another branch relies on.</dd></div>
+          <div><dt>What breaks if I touch this?</dt><dd>The blast radius of a symbol, step by step, through every indexed repository. Guesses are marked as guesses.</dd></div>
+          <div><dt>How long does work take to land?</dt><dd>First commit to trunk, measured from the commit graph. Squashed and rebased branches are matched by content.</dd></div>
+          <div><dt>What gets undone?</dt><dd>Reverts and partial restorations, found by comparing code and not by reading commit messages.</dd></div>
+          <div><dt>What moves together for no visible reason?</dt><dd>Files that keep changing in the same commits with no import or call between them.</dd></div>
+        </dl>
+      </section>
+
+      <section class="trust">
+        <h2>Git in, facts out</h2>
+        <div class="columns">
+          <p><strong>Only git.</strong> No forge API, tokens, webhooks or network. If it is not in the object database, cgraph does not claim to know it.</p>
+          <p><strong>Read-only.</strong> The web server has no route that writes, answers only to local names, and never sends anyone’s email address.</p>
+          <p><strong>Checked.</strong> An incremental index must equal a full rebuild. That is fuzzed with random histories, and <code>cgraph verify</code> checks yours.</p>
+        </div>
+        <p><a href={`${base}design/`}>How it is built and what is proven</a></p>
+      </section>
+
+      <section class="split agents">
+        <div>
+          <h2>Your agent can ask too</h2>
+          <p>
+            <code>cgraph mcp</code> gives a coding agent the same graph: what depends on a function, what
+            is being changed on other branches, and how the code got this way.
+          </p>
+          <p><a href={`${base}agents/`}>Connect an agent</a></p>
+        </div>
+        <pre><code>claude mcp add cgraph -- cgraph mcp</code></pre>
+      </section>
+    </main>
+
+    <footer>
+      <span>MIT licensed</span>
+      <a href={`${base}start/`}>Docs</a>
+      <a href={`${base}cli/`}>Command reference</a>
+      <a href={`${repo}/releases`}>Releases</a>
+      <a href={repo}>Source</a>
+    </footer>
+
+    <script is:inline type="module">
+      const stage = document.getElementById("stage"), { demo } = stage.dataset;
+      try {
+        const [{ GraphView }, map] = await Promise.all([
+          import(`${demo}graph.js`),
+          fetch(`${demo}data/map.json`).then((r) => r.json()),
+        ]);
+        const view = new GraphView(document.getElementById("gl"), document.getElementById("labels"), { onSelect() {}, onHover() {} });
+        const wide = matchMedia("(min-width: 900px)");
+        const place = () => { view.inset = wide.matches ? { left: innerWidth * 0.42, right: 10, top: 70, bottom: 30 } : { left: 0, right: 0, top: 0, bottom: 0 }; view.fit(false); };
+        const first = map.events[0]?.[1] ?? map.latest, span = map.latest - first;
+        view.halfLife = Math.max(span / 86400 / 6, 0.02); // Six half-lives across whatever history there is.
+        view.setMap(map);
+        place();
+        addEventListener("resize", place);
+        const when = document.getElementById("when");
+        const show = (t) => { view.setTime(t); when.textContent = new Date(t * 1000).toISOString().slice(0, 10); };
+        show(map.latest);
+        new IntersectionObserver(([e]) => { view.paused = !e.isIntersecting; }).observe(stage);
+        if (!matchMedia("(prefers-reduced-motion: reduce)").matches && span > 0) {
+          const run = 22_000, rest = 9_000, began = performance.now() - run;
+          let last = 0;
+          const tick = (now) => {
+            requestAnimationFrame(tick);
+            if (view.paused || now - last < 66) return;
+            last = now;
+            const at = (now - began) % (run + rest);
+            show(at > run ? map.latest : first + (span * at) / run);
+          };
+          requestAnimationFrame(tick);
+        }
+      } catch {
+        stage.classList.add("still"); // No WebGL, or no demo built: a picture will do.
+      }
+    </script>
+  </body>
+</html>

@@ -22,7 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: version
         name: The tag, Cargo.toml and CHANGELOG.md agree
         run: |
@@ -52,7 +52,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       NAME: cgraph-${{ needs.check.outputs.version }}-${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { fetch-depth: 0 }
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
@@ -77,7 +77,7 @@ jobs:
             tar -czf "$NAME.tar.gz" "$NAME"
           fi
           rm -r "$NAME"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "${{ env.NAME }}", path: dist/*, if-no-files-found: error }
 
   # The installer people will pipe into a shell, against the archives just built.
@@ -86,8 +86,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { path: dist, merge-multiple: true }
       - env: { VERSION: "${{ needs.check.outputs.version }}" }
         run: |
@@ -107,8 +107,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { path: dist, merge-multiple: true }
       - run: cd dist && sha256sum cgraph-* > SHA256SUMS
       - uses: actions/attest@v4
