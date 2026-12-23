@@ -1,0 +1,259 @@
+//! Oracle tests: the core against naive restatements of its own definitions.
+
+use cgraph_core::dag::{Dag, DagError};
+use cgraph_core::graph::{Adjacency, Direction, EdgeKind, EdgeSet, Provenance};
+use cgraph_core::heat::{self, ONE};
+use cgraph_core::lineage::{Lineage, Move};
+use cgraph_core::partition::{Class, Head, partition};
+use cgraph_core::revert::{Transition, detect};
+use cgraph_core::{coupling, flow};
+use proptest::prelude::*;
+use std::collections::BTreeSet;
+
+/// Every DAG on `n` nodes whose edges point from higher to lower index.
+fn all_dags(n: u32) -> impl Iterator<Item = Vec<Vec<u32>>> {
+    let slots: Vec<(u32, u32)> = (0..n).flat_map(|c| (0..c).map(move |p| (c, p))).collect();
+    (0..1u32 << slots.len()).map(move |mask| {
+        let mut parents = vec![Vec::new(); n as usize];
+        for (bit, &(c, p)) in slots.iter().enumerate() {
+            if mask >> bit & 1 == 1 {
+                parents[c as usize].push(p);
+            }
+        }
+        parents
+    })
+}
+
+fn naive_reach(parents: &[Vec<u32>], from: u32) -> BTreeSet<u32> {
+    let mut out = BTreeSet::from([from]);
+    for &p in &parents[from as usize] {
+        out.extend(naive_reach(parents, p));
+    }
+    out
+}
+
+/// Exhaustive over every 5-commit history, trunk position, second head, and an assignment
+/// of patches that includes collisions.
+#[test]
+fn partition_matches_its_definition_on_every_small_history() {
+    const N: u32 = 5;
+    let patches: Vec<Option<u128>> = vec![Some(1), Some(2), Some(1), Some(3), Some(2)];
+    let mut checked = 0;
+    for parents in all_dags(N) {
+        let dag = Dag::new(parents.clone(), &[0; N as usize]).unwrap();
+        for trunk in 0..N {
+            for tip in 0..N {
+                let heads = [Head { tip, squash_patch: None }];
+                let got = partition(&dag, Some(trunk), &heads, &patches);
+                let on_trunk = naive_reach(&parents, trunk);
+                let on_branch = naive_reach(&parents, tip);
+                for c in 0..N {
+                    let same_on_trunk =
+                        on_trunk.iter().any(|&t| patches[t as usize] == patches[c as usize]);
+                    let ok = match got.class(c) {
+                        Class::Trunk => on_trunk.contains(&c),
+                        Class::Unreachable => !on_trunk.contains(&c) && !on_branch.contains(&c),
+                        Class::Landed { as_commit } => {
+                            !on_trunk.contains(&c)
+                                && on_branch.contains(&c)
+                                && on_trunk.contains(&as_commit)
+                                && patches[as_commit as usize] == patches[c as usize]
+                        }
+                        Class::Duplicate { of } => {
+                            !on_trunk.contains(&c)
+                                && !same_on_trunk
+                                && got.class(of) == Class::Dev
+                                && patches[of as usize] == patches[c as usize]
+                        }
+                        Class::Dev => {
+                            !on_trunk.contains(&c) && on_branch.contains(&c) && !same_on_trunk
+                        }
+                    };
+                    assert!(
+                        ok,
+                        "{parents:?} trunk={trunk} tip={tip} commit={c} {:?}",
+                        got.class(c)
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 1024 * 25 * 5);
+}
+
+/// Every second of the default half-life's whole support, not a sample. The solver cannot
+/// get through this division; brute force does it in about a second.
+#[test]
+fn decay_never_increases_across_its_entire_range() {
+    const FORTNIGHT: u32 = 14 * 86_400;
+    let mut previous = ONE;
+    for age in 0..=33 * i64::from(FORTNIGHT) + 1 {
+        let now = heat::decay(age, FORTNIGHT);
+        assert!(now <= previous, "rose at {age}s");
+        previous = now;
+    }
+    assert_eq!(previous, 0);
+}
+
+#[test]
+fn squashed_branch_counts_once() {
+    // 0 --- 3 (squash of 1,2)   trunk
+    //  \--- 1 --- 2 --- 4       branch, 4 stacked on top after the squash
+    let dag = Dag::new(vec![vec![], vec![0], vec![1], vec![0], vec![2]], &[0, 1, 2, 3, 4]).unwrap();
+    let patches = [Some(1), Some(2), Some(3), Some(99), Some(5)];
+    let heads = [Head { tip: 2, squash_patch: Some(99) }, Head { tip: 4, squash_patch: Some(7) }];
+    let p = partition(&dag, Some(3), &heads, &patches);
+    assert_eq!(p.squashed_as, vec![Some(3), None]);
+    assert_eq!(p.class(1), Class::Landed { as_commit: 3 });
+    assert_eq!(p.class(2), Class::Landed { as_commit: 3 });
+    assert_eq!(p.class(4), Class::Dev, "work stacked on a landed branch is still in flight");
+
+    let a = flow::arrivals(&dag, Some(3), &p, &[0, 10, 20, 30, 40], &[0, 11, 21, 100, 41]);
+    assert_eq!(a[1].how, flow::How::Content);
+    assert_eq!((a[1].commits, a[1].cycle_time), (2, Some(90)));
+}
+
+#[test]
+fn merges_attribute_only_what_they_bring() {
+    // 0 - 1 - 4 - 6   trunk; 2 merges at 4, 5 (which had merged trunk back) at 6
+    let parents = vec![vec![], vec![0], vec![0], vec![2, 1], vec![1, 2], vec![3], vec![4, 5]];
+    let dag = Dag::new(parents, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
+    let p = partition(&dag, Some(6), &[], &[None; 7]);
+    let t = [0, 10, 20, 30, 40, 50, 60];
+    let merges: Vec<_> = flow::arrivals(&dag, Some(6), &p, &t, &t)
+        .into_iter()
+        .filter(|a| a.how == flow::How::Merge)
+        .map(|a| (a.commit, a.commits, a.cycle_time))
+        .collect();
+    assert_eq!(merges, vec![(4, 1, Some(20)), (6, 2, Some(30))]);
+}
+
+#[test]
+fn malformed_graphs_are_rejected() {
+    let missing = Dag::new(vec![vec![3]], &[0]).unwrap_err();
+    assert_eq!(missing, DagError::UnknownParent { commit: 0, parent: 3 });
+    assert_eq!(Dag::new(vec![vec![1], vec![0]], &[0, 0]).unwrap_err(), DagError::Cycle);
+}
+
+fn arb_dag() -> impl Strategy<Value = (Vec<Vec<u32>>, Vec<i64>)> {
+    (1usize..40).prop_flat_map(|n| {
+        let parents = (0..n)
+            .map(|c| prop::collection::btree_set(0..c.max(1) as u32, 0..3.min(c + 1)))
+            .collect::<Vec<_>>()
+            .prop_map(|v| {
+                v.into_iter()
+                    .enumerate()
+                    .map(|(c, ps)| ps.into_iter().filter(|&p| (p as usize) < c).collect())
+                    .collect()
+            });
+        (parents, prop::collection::vec(-100i64..100, n))
+    })
+}
+
+proptest! {
+    #[test]
+    fn order_respects_ancestry_despite_bad_clocks((parents, times) in arb_dag()) {
+        let dag = Dag::new(parents.clone(), &times).unwrap();
+        prop_assert_eq!(dag.order().len(), parents.len());
+        for (c, ps) in parents.iter().enumerate() {
+            for &p in ps {
+                prop_assert!(dag.rank(p) < dag.rank(c as u32));
+            }
+        }
+    }
+
+    #[test]
+    fn decay_is_monotone(age in 0i64..1 << 40, step in 0i64..1 << 30, h in 1u32..) {
+        prop_assert!(heat::decay(age, h) >= heat::decay(age + step, h));
+    }
+
+    #[test]
+    fn decay_halves(age in 0i64..1 << 34, h in 1u32..1 << 28) {
+        prop_assert_eq!(heat::decay(age + i64::from(h), h), heat::decay(age, h) / 2);
+    }
+
+    #[test]
+    fn breadth_is_monotone(v in 0..=ONE, n in 1u32..100_000) {
+        prop_assert!(heat::breadth(v, n) >= heat::breadth(v, n + 1));
+    }
+
+    /// Resolution agrees with replaying the moves one by one.
+    #[test]
+    fn lineage_matches_replay(
+        raw in prop::collection::vec((0u32..5, 0u32..5), 0..12),
+        key in 0u32..5,
+        at in 0u32..12,
+    ) {
+        let moves: Vec<Move> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, &(from, to))| Move { rank: i as u32, from, to })
+            .collect();
+        let mut expect = key;
+        for m in moves.iter().filter(|m| m.rank > at) {
+            if m.from == expect {
+                expect = m.to;
+            }
+        }
+        prop_assert_eq!(Lineage::new(moves).resolve(key, at), expect);
+    }
+
+    /// Undoing a random history backwards, commit by commit, is seen as exactly that.
+    #[test]
+    fn a_fully_undone_history_is_all_reverts(states in prop::collection::vec((0u32..4, 1u128..1000), 1..15)) {
+        let mut now = [None; 4];
+        let mut history: Vec<Vec<Transition>> = Vec::new();
+        for (i, &(key, v)) in states.iter().enumerate() {
+            // Unique digests keep every change set distinct.
+            let new = Some(v * 100 + i as u128);
+            history.push(vec![Transition { key, old: now[key as usize], new }]);
+            now[key as usize] = new;
+        }
+        let undo: Vec<_> = history.iter().rev().map(|c| vec![c[0].inverse()]).collect();
+        let n = history.len();
+        history.extend(undo);
+        let parents = (0..history.len() as u32).map(|i| i.checked_sub(1).into_iter().collect()).collect();
+        let dag = Dag::new(parents, &vec![0; history.len()]).unwrap();
+        let got = detect(&dag, &history, |_| true);
+        prop_assert_eq!(got.exact.len(), n);
+        for u in got.exact {
+            prop_assert_eq!((u.by + u.of) as usize, 2 * n - 1);
+        }
+    }
+
+    #[test]
+    fn closure_is_reachability(edges in prop::collection::vec((0u32..12, 0u32..12), 0..40), root in 0u32..12) {
+        let mut set = EdgeSet::default();
+        for &(s, d) in &edges {
+            set.observe(s, d, EdgeKind::Calls, Provenance::Syntax);
+        }
+        let adj = Adjacency::new(12, &set);
+        let down = adj.closure(&[root], Direction::Dependencies, u32::MAX);
+        // Bellman-Ford as the oracle.
+        let mut dist = [u32::MAX; 12];
+        dist[root as usize] = 0;
+        for _ in 0..12 {
+            for &(s, d) in &edges {
+                if dist[s as usize] != u32::MAX {
+                    dist[d as usize] = dist[d as usize].min(dist[s as usize] + 1);
+                }
+            }
+        }
+        for n in 0..12u32 {
+            prop_assert_eq!(down.get(&n).copied().unwrap_or(u32::MAX), dist[n as usize]);
+            let up = adj.closure(&[n], Direction::Dependents, u32::MAX);
+            prop_assert_eq!(down.contains_key(&n), up.contains_key(&root));
+        }
+    }
+
+    #[test]
+    fn coupling_counts(sets in prop::collection::vec(prop::collection::btree_set(0u32..6, 0..5), 0..30)) {
+        let sets: Vec<Vec<u32>> = sets.into_iter().map(|s| s.into_iter().collect()).collect();
+        for p in coupling::pairs(sets.iter().map(Vec::as_slice), 10, 1) {
+            let both = sets.iter().filter(|s| s.contains(&p.a) && s.contains(&p.b)).count();
+            prop_assert_eq!(p.together as usize, both);
+            prop_assert!(p.together <= p.of && p.percent() <= 100);
+        }
+    }
+}
