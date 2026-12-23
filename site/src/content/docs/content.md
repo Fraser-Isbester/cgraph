@@ -25,12 +25,21 @@ symbols that kept their name, then symbols that kept only their body. A match mu
 both sides, so two identical helpers are never confused, and very short symbols are not matched by
 body alone.
 
+A commit from a branch that had not seen the rename yet still counts for the symbol under its new
+name, whichever came first by the clock.
+
 A symbol that is renamed *and* edited in one commit reads as one deletion and one
 addition.
 
+## Deleted code
+
+A symbol that no longer exists on any branch is not ranked. What happened to it still counts for
+the file it was in, or for the closest directory that is left if the file is gone too.
+
 ## Reverts
 
-- **Exact**: a commit whose changes are the precise inverse of an earlier commit's.
+- **Exact**: a commit whose changes are the precise inverse of those in a commit it descends from.
+  A parallel branch that happens to go the other way undid nothing.
 - **Reapplied**: the inverse of a revert.
 - **Partial**: a commit that puts at least one symbol back into an earlier state.
 
@@ -42,7 +51,8 @@ restoration is often ordinary work, and with release branches merged in turn it 
 
 A branch is landed when trunk contains its tip, or when some trunk commit makes exactly the change
 that the whole branch makes, or when each of its commits has a twin on trunk. Changes are compared
-as `git patch-id` does, by the lines added and removed and not by where in the file they fall.
+by the lines added and removed and by the symbols those lines are in, not by line number or by
+the lines around them. That is a little more forgiving of a rebase than `git patch-id`.
 
 This needs the branch to still exist somewhere in your clone. If the branch was squashed *and*
 deleted, git holds no trace of it, and cgraph counts one direct commit. If the squash was edited,

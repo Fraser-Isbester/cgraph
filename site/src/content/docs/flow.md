@@ -28,7 +28,11 @@ one function.
 A **crossing** is the quieter case: one branch changes a function, and another changes code that
 uses it. Both merge cleanly and may still be wrong together.
 
-Branches stacked on each other do not contend over the commits they share. Branches whose last
+Crossings are found between repositories in a shared index too, with branches written as
+`repository:branch`.
+
+Branches stacked on each other do not contend over the commits they share, and neither do branches
+that carry the same cherry-pick. Branches whose last
 commit is more than 90 days before the newest one are stale and left out.
 
 ## Coupling

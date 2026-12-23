@@ -29,7 +29,8 @@ is linked to the package and to neither repository. A wrong edge is worse than a
 
 ## Names
 
-A repository is called after its directory. Use `--name` when two would clash:
+A repository is called after its directory. When two would clash, cgraph stops rather than let one
+replace the other. Use `--name`:
 
 ```sh
 cgraph index ~/work/api --name work-api

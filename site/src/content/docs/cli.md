@@ -24,7 +24,7 @@ description: Every command, option and exit code.
 ## Options for every command
 
 - `--db <FILE|URL>` or `CGRAPH_DB`: which index to use. The default is inside `.git`.
-- `-C, --repo <DIR>`: act as if started there.
+- `-C, --repo <DIR>`: act as if started there. Relative paths, `--db` included, are read from there.
 - `--json`: one JSON document on standard output. Fields may be added in minor versions and are
   not renamed or removed.
 - `--frozen`: do not catch up with git first.

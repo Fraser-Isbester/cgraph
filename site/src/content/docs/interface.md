@@ -50,7 +50,8 @@ cgraph export ./site-dir
 ```
 
 writes the same interface as static files, with the data in them. It needs a web server but no
-cgraph; the [demo](/cgraph/demo/) is made this way on every deploy. An export contains symbol names, commit
+cgraph; the [demo](/cgraph/demo/) is made this way on every deploy. It answers for a half-life of 14 days, and has no
+source view. An export contains symbol names, commit
 subjects and author names, but no source code and no email addresses.
 
 ## Who can reach it

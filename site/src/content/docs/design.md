@@ -50,7 +50,8 @@ past is read through it. Nothing stored is rewritten.
 | One commit adds at most 8 units of heat | Proven with Kani |
 | Combining evidence for an edge can only strengthen it | A semilattice. Laws proven with Kani |
 | Trunk, unlanded, landed, duplicate and unreachable split all commits | Checked against a naive model on every commit graph of up to five commits, and on random larger ones |
-| Incremental index equals a full rebuild | Random histories with merges, squashes, reverts, moved files, force pushes and deleted branches, indexed step by step and at once, compared byte by byte. 1,500 on each pull request and 10,000 a week |
+| Incremental index equals a full rebuild | Random histories with merges, squashes, reverts, moved files, force pushes, deleted branches and clones cut short and deepened, indexed step by step and at once, compared byte by byte. 1,500 on each pull request and 10,000 a week |
+| Readers see whole indexes only | New commits are staged out of sight and revealed in one transaction, rebuilds included. Tested on both databases |
 | SQLite and Postgres behave the same | One contract test suite, equal digests |
 | Nothing over HTTP can write | Read-only handle, every other verb refused, tested on every route |
 | The same commits give the same answers | No clock, no randomness, no hash order in any result |
@@ -86,8 +87,8 @@ Measured on a small cloud machine with a release build:
 
 | Repository | First index | Any question | `verify` |
 | --- | --- | --- | --- |
-| 20,000 small generated commits over 400 files | 6.3 s | 0.2 s | 6.3 s |
-| 120 published releases of Tokio, about 600 files | 7.6 s | 0.2 s | 4.2 s |
+| 20,000 small generated commits over 400 files | 6.4 s | 0.2 s | 5.8 s |
+| 120 published releases of Tokio, about 600 files | 4.0 s | 0.2 s | 3.9 s |
 
 After the first index, only new commits are read.
 
