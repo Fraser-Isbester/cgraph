@@ -1,0 +1,422 @@
+//! Stored facts, assembled into something that can answer questions.
+//!
+//! A [`Model`] is built in one pass from snapshots and is immutable afterwards. It keeps
+//! events rather than totals, so heat at any moment, with any half-life, is one linear scan
+//! away: that is what makes time travel in the UI possible.
+
+use anyhow::{Context, Result, bail};
+use cgraph_core::contention::BranchWork;
+use cgraph_core::dag::Dag;
+use cgraph_core::flow::{self, Arrival};
+use cgraph_core::graph::{Adjacency, NodeIx, NodeKind};
+use cgraph_core::heat::{self, Heat};
+use cgraph_core::lineage::{Lineage, Move};
+use cgraph_core::partition::{self, Class, Partition};
+use cgraph_core::revert::{self, Reverts, Transition};
+use cgraph_core::{CommitIx, KeyIx};
+use cgraph_lang::link::{self, CodeGraph, ProjectFile, SourceFile, node_id};
+use cgraph_store::{Commit, Oid, Repo, Snapshot, Store};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+pub const DAY: i64 = 86_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// One symbol changing in one commit that counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Event {
+    pub node: NodeIx,
+    pub repo: u32,
+    pub commit: CommitIx,
+    pub time: i64,
+    /// Symbols the commit touched in all.
+    pub breadth: u32,
+    /// From an unlanded branch rather than trunk.
+    pub dev: bool,
+    pub verb: Verb,
+}
+
+/// A trunk change to the number of symbols, for growth over time.
+#[derive(Clone, Copy, Debug)]
+pub struct Birth {
+    pub time: i64,
+    pub delta: i32,
+}
+
+pub struct Branch {
+    pub name: String,
+    pub tip: CommitIx,
+    /// Set when the branch is fully on trunk by content though not by ancestry.
+    pub squashed_as: Option<CommitIx>,
+    pub on_trunk: bool,
+    /// Commits that are still only here.
+    pub ahead: u32,
+    pub work: BranchWork,
+}
+
+pub struct RepoModel {
+    pub repo: Repo,
+    /// Changes are moved out into events; the rest of each commit stays.
+    pub commits: Vec<Commit>,
+    pub dag: Dag,
+    pub partition: Partition,
+    pub reverts: Reverts,
+    pub arrivals: Vec<Arrival>,
+    pub branches: Vec<Branch>,
+    pub births: Vec<Birth>,
+    /// Counting commits whose changes were all formatting, comments or merges.
+    pub quiet_commits: u32,
+}
+
+impl RepoModel {
+    pub fn trunk(&self) -> Option<CommitIx> {
+        self.repo.trunk.and_then(|t| self.find(t))
+    }
+
+    pub fn find(&self, oid: Oid) -> Option<CommitIx> {
+        self.commits.binary_search_by_key(&oid, |c| c.oid).ok().map(|i| i as CommitIx)
+    }
+}
+
+pub struct Model {
+    pub graph: CodeGraph,
+    pub adjacency: Adjacency,
+    pub repos: Vec<RepoModel>,
+    pub events: Vec<Event>,
+    /// Nodes that exist only on unlanded branches.
+    pub pending: HashSet<NodeIx>,
+    /// Time of the newest commit. The default "now", so that the same history always gives
+    /// the same answer whenever it is asked.
+    pub latest: i64,
+}
+
+impl Model {
+    pub fn load(store: &mut dyn Store) -> Result<Model> {
+        let mut snapshots = Vec::new();
+        for repo in store.repos()? {
+            // Gone since we listed it: someone removed it, which is fine.
+            snapshots.extend(store.load(&repo.name)?);
+        }
+        if snapshots.is_empty() {
+            bail!("the index is empty (run `cgraph index` first)");
+        }
+        Model::build(snapshots)
+    }
+
+    pub fn build(mut snapshots: Vec<Snapshot>) -> Result<Model> {
+        let (mut files, mut projects) = (Vec::new(), Vec::new());
+        for s in &mut snapshots {
+            for f in std::mem::take(&mut s.files) {
+                if let Some(m) = f.manifest {
+                    projects.push(ProjectFile {
+                        repo: s.repo.name.clone(),
+                        path: f.path.clone(),
+                        manifest: Arc::new(m),
+                    });
+                }
+                files.push(SourceFile {
+                    repo: s.repo.name.clone(),
+                    path: f.path,
+                    outline: f.outline.map(Arc::new),
+                });
+            }
+        }
+        let mut graph = link::link(&files, &projects, &[]);
+        let mut events = Vec::new();
+        let mut pending = HashSet::new();
+        let mut repos = Vec::new();
+        for (i, s) in snapshots.into_iter().enumerate() {
+            let name = s.repo.name.clone();
+            let built = build_repo(i as u32, s, &mut graph, &mut events, &mut pending)
+                .with_context(|| format!("repository {name}"))?;
+            repos.push(built);
+        }
+        events.sort_by_key(|e| (e.time, e.repo, e.commit, e.node));
+        let latest = repos
+            .iter()
+            .flat_map(|r| {
+                r.commits
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| r.partition.classes[*i] != Class::Unreachable)
+                    .map(|(_, c)| c.commit_time)
+            })
+            .max()
+            .unwrap_or(0);
+        let adjacency = Adjacency::new(graph.nodes.len(), &graph.edges);
+        Ok(Model { graph, adjacency, repos, events, pending, latest })
+    }
+
+    /// Heat of each node by itself, as of a moment. Later events have not happened yet.
+    pub fn heat(&self, as_of: i64, half_life: u32) -> Vec<Heat> {
+        let mut out = vec![Heat::default(); self.graph.nodes.len()];
+        for e in &self.events {
+            // Events are in time order.
+            if e.time > as_of {
+                break;
+            }
+            let value = heat::breadth(heat::decay(as_of - e.time, half_life), e.breadth);
+            let one =
+                if e.dev { Heat { ci: 0, delta: value } } else { Heat { ci: value, delta: 0 } };
+            let slot = &mut out[e.node as usize];
+            *slot = slot.merge(one);
+        }
+        out
+    }
+
+    /// Add every node's heat to all of its ancestors.
+    pub fn roll_up(&self, mut heat: Vec<Heat>) -> Vec<Heat> {
+        // Parents always precede children, so one backwards pass is enough.
+        for i in (0..heat.len()).rev() {
+            if let Some(p) = self.graph.nodes[i].parent {
+                debug_assert!((p as usize) < i);
+                heat[p as usize] = heat[p as usize].merge(heat[i]);
+            }
+        }
+        heat
+    }
+
+    /// Resolve what a person typed: a full id, a path, or the tail of either.
+    pub fn find(&self, query: &str) -> Result<NodeIx> {
+        if let Some(ix) = self.graph.find(query) {
+            return Ok(ix);
+        }
+        let candidates = self.search(query);
+        match candidates.as_slice() {
+            [] => bail!("nothing in the index matches {query:?}"),
+            [one] => Ok(*one),
+            many => {
+                let shown: Vec<String> =
+                    many.iter().take(12).map(|&n| self.graph.node(n).id()).collect();
+                let more = many.len().saturating_sub(shown.len());
+                let more =
+                    if more > 0 { format!("\n  ... and {more} more") } else { String::new() };
+                bail!("{query:?} is ambiguous:\n  {}{more}", shown.join("\n  "))
+            }
+        }
+    }
+
+    /// Nodes matching a query at its best level of precision.
+    pub fn search(&self, query: &str) -> Vec<NodeIx> {
+        let tail = |id: &str| {
+            id.strip_suffix(query)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with([':', '/', '.', '>']))
+        };
+        let all = || self.graph.nodes.iter().enumerate();
+        let exact: Vec<NodeIx> =
+            all().filter(|(_, n)| tail(&n.id())).map(|(i, _)| i as NodeIx).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let lower = query.to_lowercase();
+        all()
+            .filter(|(_, n)| n.id().to_lowercase().contains(&lower))
+            .map(|(i, _)| i as NodeIx)
+            .collect()
+    }
+}
+
+fn verb(old: Option<u128>, new: Option<u128>) -> Verb {
+    match (old, new) {
+        (None, _) => Verb::Added,
+        (_, None) => Verb::Removed,
+        _ => Verb::Modified,
+    }
+}
+
+fn build_repo(
+    repo_ix: u32,
+    s: Snapshot,
+    graph: &mut CodeGraph,
+    events: &mut Vec<Event>,
+    pending: &mut HashSet<NodeIx>,
+) -> Result<RepoModel> {
+    let Snapshot { repo, mut commits, .. } = s;
+    let find = |oid: &Oid| -> Result<CommitIx> {
+        let at = commits.binary_search_by_key(oid, |c| c.oid);
+        at.map(|i| i as CommitIx).ok().with_context(|| {
+            format!("commit {oid} is missing from the index (run `cgraph index --rebuild`)")
+        })
+    };
+    let parents: Vec<Vec<CommitIx>> =
+        commits.iter().map(|c| c.parents.iter().map(&find).collect()).collect::<Result<_>>()?;
+    let commit_times: Vec<i64> = commits.iter().map(|c| c.commit_time).collect();
+    let author_times: Vec<i64> = commits.iter().map(|c| c.author_time).collect();
+    let patches: Vec<Option<u128>> = commits.iter().map(|c| c.patch).collect();
+    let trunk = repo.trunk.as_ref().map(&find).transpose()?;
+    let heads: Vec<partition::Head> = repo
+        .heads
+        .iter()
+        .map(|h| Ok(partition::Head { tip: find(&h.oid)?, squash_patch: h.squash_patch }))
+        .collect::<Result<_>>()?;
+    let dag = Dag::new(parents, &commit_times)?;
+    let partition = partition::partition(&dag, trunk, &heads, &patches);
+
+    // Intern names. Changes are taken out of the commits; only the summary stays.
+    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut ids: HashMap<(String, String), KeyIx> = HashMap::new();
+    let mut intern = |key: (String, String)| -> KeyIx {
+        *ids.entry(key).or_insert_with_key(|k| {
+            keys.push(k.clone());
+            keys.len() as KeyIx - 1
+        })
+    };
+    struct Change {
+        key: KeyIx,
+        from: Option<KeyIx>,
+        kind: NodeKind,
+        old: Option<u128>,
+        new: Option<u128>,
+    }
+    let changes: Vec<Vec<Change>> = commits
+        .iter_mut()
+        .map(|c| {
+            std::mem::take(&mut c.changes)
+                .into_iter()
+                .map(|ch| Change {
+                    key: intern((ch.path, ch.qual)),
+                    from: ch.from.map(&mut intern),
+                    kind: ch.kind,
+                    old: ch.old,
+                    new: ch.new,
+                })
+                .collect()
+        })
+        .collect();
+
+    let on_trunk = |c: usize| partition.classes[c] == Class::Trunk;
+    let lineage = Lineage::new(changes.iter().enumerate().filter(|(c, _)| on_trunk(*c)).flat_map(
+        |(c, list)| {
+            let rank = dag.rank(c as CommitIx);
+            list.iter().filter_map(move |ch| ch.from.map(|from| Move { rank, from, to: ch.key }))
+        },
+    ));
+
+    let transitions: Vec<Vec<Transition>> = changes
+        .iter()
+        .map(|list| {
+            let mut out = Vec::with_capacity(list.len());
+            for ch in list {
+                // A move is a disappearance and an appearance.
+                match ch.from {
+                    Some(from) => {
+                        out.push(Transition { key: from, old: ch.old, new: None });
+                        out.push(Transition { key: ch.key, old: None, new: ch.new });
+                    }
+                    None => out.push(Transition { key: ch.key, old: ch.old, new: ch.new }),
+                }
+            }
+            out
+        })
+        .collect();
+    let reverts = revert::detect(&dag, &transitions, |c| on_trunk(c as usize));
+
+    // Symbols that branches add: whatever the latest unlanded change to them left behind.
+    let mut dev_state: BTreeMap<KeyIx, (NodeKind, bool)> = BTreeMap::new();
+    for &c in dag.order() {
+        if partition.class(c) == Class::Dev {
+            for ch in &changes[c as usize] {
+                dev_state.insert(ch.key, (ch.kind, ch.new.is_some()));
+            }
+        }
+    }
+    let place = |key: KeyIx| {
+        let (path, qual) = &keys[key as usize];
+        node_id(&repo.name, path, qual)
+    };
+    let before = graph.nodes.len() as NodeIx;
+    for (&key, &(kind, exists)) in &dev_state {
+        if exists && graph.find(&place(key)).is_none() {
+            let (path, qual) = &keys[key as usize];
+            graph.pending(&repo.name, path, qual, kind);
+        }
+    }
+    pending.extend(before..graph.nodes.len() as NodeIx);
+
+    let node_of: HashMap<KeyIx, NodeIx> =
+        (0..keys.len() as KeyIx).filter_map(|k| graph.find(&place(k)).map(|n| (k, n))).collect();
+    let locate = |key: KeyIx, c: CommitIx| {
+        node_of.get(&lineage.resolve(key, dag.rank(c))).or_else(|| node_of.get(&key)).copied()
+    };
+
+    let mut births = Vec::new();
+    let mut touched: HashMap<CommitIx, Vec<NodeIx>> = HashMap::new();
+    let mut quiet_commits = 0;
+    for (c, list) in changes.iter().enumerate() {
+        let class = partition.classes[c];
+        if !class.counts() {
+            continue;
+        }
+        let (ix, dev) = (c as CommitIx, class == Class::Dev);
+        // Moving code without changing it is not attention to that code.
+        let real = |ch: &&Change| ch.from.is_none() || ch.old != ch.new;
+        let breadth = list.iter().filter(real).count() as u32;
+        quiet_commits += u32::from(breadth == 0);
+        for ch in list.iter().filter(real) {
+            let Some(node) = locate(ch.key, ix) else { continue };
+            let time = commits[c].commit_time;
+            let verb = verb(ch.old, ch.new);
+            events.push(Event { node, repo: repo_ix, commit: ix, time, breadth, dev, verb });
+            if dev {
+                touched.entry(ix).or_default().push(node);
+            }
+        }
+        if !dev {
+            let delta: i32 = list
+                .iter()
+                .filter(|ch| ch.kind != NodeKind::File && ch.from.is_none())
+                .map(|ch| i32::from(ch.old.is_none()) - i32::from(ch.new.is_none()))
+                .sum();
+            if delta != 0 {
+                births.push(Birth { time: commits[c].commit_time, delta });
+            }
+        }
+    }
+    births.sort_by_key(|b| b.time);
+
+    let branches = heads
+        .iter()
+        .zip(&repo.heads)
+        .zip(&partition.squashed_as)
+        .map(|((head, stored), squashed_as)| {
+            let mut work = BranchWork { tip: head.tip, touched: BTreeMap::new() };
+            let mut ahead = 0;
+            let mut seen = partition.trunk.clone();
+            dag.absorb(&mut seen, [head.tip], |c| {
+                if partition.class(c) == Class::Dev {
+                    ahead += 1;
+                    for &n in touched.get(&c).into_iter().flatten() {
+                        work.touched.entry(n).or_default().push(c);
+                    }
+                }
+            });
+            Branch {
+                name: stored.name.clone(),
+                tip: head.tip,
+                squashed_as: *squashed_as,
+                on_trunk: partition.trunk.contains(head.tip),
+                ahead,
+                work,
+            }
+        })
+        .collect();
+
+    let arrivals = flow::arrivals(&dag, trunk, &partition, &author_times, &commit_times);
+    Ok(RepoModel {
+        repo,
+        commits,
+        dag,
+        partition,
+        reverts,
+        arrivals,
+        branches,
+        births,
+        quiet_commits,
+    })
+}

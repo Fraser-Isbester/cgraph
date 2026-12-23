@@ -106,6 +106,47 @@ impl CodeGraph {
         ix
     }
 
+    /// A symbol that is not on trunk yet, along with whatever contains it.
+    ///
+    /// Added after linking: it has a place in the tree but no resolved references.
+    pub fn pending(&mut self, repo: &str, path: &str, qual: &str, kind: NodeKind) -> NodeIx {
+        if let Some(ix) = self.find(&node_id(repo, path, qual)) {
+            return ix;
+        }
+        let (parent, name) = if qual.is_empty() {
+            let dir = parent_dir(path);
+            let parent =
+                (!path.is_empty()).then(|| self.pending(repo, dir, "", NodeKind::Directory));
+            (parent, if path.is_empty() { repo } else { base_name(path) })
+        } else {
+            let (outer, name) = qual.rsplit_once('.').unwrap_or(("", qual));
+            let outer = self
+                .find(&node_id(repo, path, outer))
+                .unwrap_or_else(|| self.pending(repo, path, "", NodeKind::File));
+            (Some(outer), name)
+        };
+        let kind = if path.is_empty() { NodeKind::Repo } else { kind };
+        let ix = self.add(Node {
+            repo: repo.to_string(),
+            path: path.to_string(),
+            qual: qual.to_string(),
+            name: name.to_string(),
+            kind,
+            parent,
+            language: Language::of_path(path),
+            start: 0,
+            end: 0,
+            tokens: 0,
+            generated: false,
+            vendored: false,
+            versions: BTreeSet::new(),
+        });
+        if let Some(parent) = parent {
+            self.edges.observe(parent, ix, EdgeKind::Contains, Provenance::Syntax);
+        }
+        ix
+    }
+
     /// The boundary node for a package whose source is not here.
     pub fn external(&mut self, ecosystem: Ecosystem, name: &str) -> NodeIx {
         self.add(Node {
