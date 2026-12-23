@@ -24,8 +24,4 @@ rustc-ice-*.txt
 #.idea/
 
 node_modules
-dist
-.astro
-.wrangler
-/site/public/demo
 /e2e/shots

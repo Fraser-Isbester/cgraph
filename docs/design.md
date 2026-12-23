@@ -1,7 +1,4 @@
----
-title: Design and proofs
-description: How cgraph is built, what is guaranteed and how, and what it does not do.
----
+# Design and proofs
 
 ## Layers
 

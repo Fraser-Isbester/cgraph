@@ -5,7 +5,7 @@ See where a codebase is alive.
 cgraph reads git history, works out which functions and types each commit really changed, and maps
 them as one graph you can watch, replay and question.
 
-![The map of four Python projects, two of them being worked on](site/public/map.jpg)
+![The map of four Python projects, two of them being worked on](assets/map.jpg)
 
 <sub>Flask, Werkzeug, Jinja and Click fused into one graph, with history rebuilt from their
 published releases.</sub>
@@ -26,8 +26,7 @@ cgraph serve     # the same, as a live map
 
 Python, Go and Rust are read down to functions and types. Other files count as whole files.
 
-[Documentation](https://fraser.isbester.com/labs/cgraph/) ·
-[Design and proofs](site/src/content/docs/design.md) · [Contributing](CONTRIBUTING.md) ·
+[Design and proofs](docs/design.md) · [Contributing](CONTRIBUTING.md) ·
 [Changelog](CHANGELOG.md)
 
 MIT licensed.

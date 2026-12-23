@@ -26,7 +26,7 @@ CGRAPH_TEST_POSTGRES=postgres://… cargo test -p cgraph-store --features postgr
 - When an answer would be a guess, leave it out or mark it. Never let it pass for a fact.
 - Changing how code is hashed or outlined means raising `EXTRACTOR_VERSION`.
 
-[Design and proofs](site/src/content/docs/design.md) explains why.
+[Design and proofs](docs/design.md) explains why.
 
 ## Releasing
 

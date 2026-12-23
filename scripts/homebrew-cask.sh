@@ -52,7 +52,7 @@ cask "cgraph" do
 
   name "cgraph"
   desc "Structural code graph with activity heat, from git alone"
-  homepage "https://fraser.isbester.com/labs/cgraph/"
+  homepage "https://github.com/Fraser-Isbester/cgraph"
 
   livecheck do
     skip "Auto-generated on release."

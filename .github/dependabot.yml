@@ -9,6 +9,6 @@ updates:
     schedule: { interval: weekly }
     groups: { minor: { update-types: [minor, patch] } }
   - package-ecosystem: npm
-    directories: [/site, /e2e]
+    directory: /e2e
     schedule: { interval: monthly }
-    groups: { site: { patterns: ["*"] } }
+    groups: { e2e: { patterns: ["*"] } }
