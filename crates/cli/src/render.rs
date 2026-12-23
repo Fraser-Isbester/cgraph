@@ -42,9 +42,14 @@ fn clip(text: &str, max: usize) -> String {
     format!("…{}", text.chars().skip(n - max + 1).collect::<String>())
 }
 
-/// Commit subjects and branch names come from strangers. Keep them from driving the terminal.
+/// Whatever a repository contains comes from strangers. Keep it from driving the terminal.
 fn safe(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+}
+
+/// The same for text that has lines of its own.
+pub fn safe_lines(text: &str) -> String {
+    text.split('\n').map(safe).collect::<Vec<_>>().join("\n")
 }
 
 fn plural(n: usize, noun: &str) -> String {
@@ -145,7 +150,7 @@ impl Out {
             return self.print_json(&rows);
         }
         for r in reports {
-            let name = self.paint(BOLD, &r.name);
+            let name = self.paint(BOLD, &safe(&r.name));
             let took = format!("{:.1}s", r.elapsed.as_secs_f64());
             if r.unchanged {
                 self.line(&format!("{name}: already up to date ({} commits)", r.total_commits))?;
@@ -248,7 +253,7 @@ impl Out {
         for r in &o.generated_from {
             self.line(&format!(
                 "{}  trunk {} at {}",
-                self.paint(BOLD, &r.name),
+                self.paint(BOLD, &safe(&r.name)),
                 safe(&r.trunk),
                 r.commit.as_deref().unwrap_or("nothing yet")
             ))?;
@@ -360,7 +365,7 @@ impl Out {
             r.last_touched.map_or(String::new(), |t| format!(", last on {}", date(t)))
         ))?;
         if !d.versions.is_empty() {
-            self.line(&format!("  locked at {}", d.versions.join(", ")))?;
+            self.line(&format!("  locked at {}", safe(&d.versions.join(", "))))?;
         }
         if !d.in_flight_on.is_empty() {
             let on = safe(&d.in_flight_on.join(", "));
@@ -620,6 +625,7 @@ mod tests {
     #[test]
     fn terminal_escapes_are_defused() {
         assert_eq!(safe("a\x1b[2Jb\nc"), "a\u{fffd}[2Jb\u{fffd}c");
+        assert_eq!(safe_lines("a\x1b[2J\nb\r"), "a\u{fffd}[2J\nb\u{fffd}");
     }
 
     #[test]

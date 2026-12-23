@@ -322,6 +322,32 @@ fn go_packages_are_called_what_they_call_themselves() {
 }
 
 #[test]
+fn go_packages_in_one_directory_are_kept_apart() {
+    let g = graph(&[
+        ("r:go.mod", "module a.b/c\n"),
+        (
+            "r:p/a_test.go",
+            "package p_test\nimport \"a.b/c/p\"\nfunc Encode() {}\nfunc TestIt() { p.Encode(); Encode() }\n",
+        ),
+        ("r:p/b_gen.go", "package main\nfunc Encode() {}\nfunc main() { Encode() }\n"),
+        ("r:p/c_test.go", "package p\nfunc TestInside() { Encode() }\n"),
+        ("r:p/z.go", "package p\nfunc Encode() {}\n"),
+        ("r:main.go", "package main\nimport \"a.b/c/p\"\nfunc main() { p.Encode() }\n"),
+    ]);
+    let calls: Vec<String> = edges(&g).into_iter().filter(|e| e.contains("-calls>")).collect();
+    assert_eq!(
+        calls,
+        [
+            "r:main.go::main -calls> r:p/z.go::Encode",
+            "r:p/a_test.go::TestIt -calls> r:p/a_test.go::Encode",
+            "r:p/a_test.go::TestIt -calls> r:p/z.go::Encode",
+            "r:p/b_gen.go::main -calls> r:p/b_gen.go::Encode",
+            "r:p/c_test.go::TestInside -calls> r:p/z.go::Encode",
+        ]
+    );
+}
+
+#[test]
 fn an_import_inside_a_function_stays_there() {
     let g = graph(&[
         ("r:a.py", "def load(): pass\n"),

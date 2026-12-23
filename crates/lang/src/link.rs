@@ -479,12 +479,37 @@ impl Linker {
             .filter_map(|f| f.path.strip_suffix("src/lib.rs").map(|d| (f.repo.as_str(), d)))
             .collect();
 
+        // A directory can hold several Go packages, of which an import means one: not the
+        // external tests in `x_test`, and `main` (say, a generator script) only if alone.
+        let mut importable: HashMap<(&str, &str), (u8, &str)> = HashMap::new();
+        for f in files {
+            let Some(o) = f.outline.as_deref().filter(|o| o.language == Language::Go) else {
+                continue;
+            };
+            let clause = o.package.as_deref().unwrap_or_default();
+            let rank = match clause {
+                _ if is_external_test(&f.path, clause) => continue,
+                "" => 0,
+                "main" => 1,
+                _ => 2,
+            };
+            let best = importable.entry((&f.repo, parent_dir(&f.path))).or_insert((rank, clause));
+            if rank > best.0 {
+                *best = (rank, clause);
+            }
+        }
+
         for f in files {
             let Some(o) = f.outline.as_deref() else { continue };
             let file = self.graph.find(&node_id(&f.repo, &f.path, "")).expect("file was placed");
             match o.language {
                 Language::Python => self.python_module(f, o, file, &packages),
-                Language::Go => self.go_module(f, o, file, &go_mods),
+                Language::Go => {
+                    let clause = o.package.as_deref().unwrap_or_default();
+                    let target = importable.get(&(f.repo.as_str(), parent_dir(&f.path)));
+                    let is_target = target.is_some_and(|(_, name)| *name == clause);
+                    self.go_module(f, o, file, &go_mods, is_target);
+                }
                 Language::Rust => self.rust_modules(f, o, file, &crate_dirs, &has_lib),
             }
             for (i, s) in o.symbols.iter().enumerate().skip(1) {
@@ -638,12 +663,12 @@ impl Linker {
         o: &Outline,
         file: NodeIx,
         mods: &[(&str, &str, &str)],
+        importable: bool,
     ) {
         let dir = parent_dir(&f.path);
         let node = self.directory(&f.repo, dir);
-        // `package x_test` in the same directory is a separate package that sees only
-        // exports, but merging the two costs nothing here and keeps tests linked.
-        let key = (f.repo.clone(), format!("{dir}/"), String::new());
+        let clause = o.package.clone().unwrap_or_default();
+        let key = (f.repo.clone(), format!("{dir}/"), clause);
         let ix = match self.module_of.get(&key) {
             Some(&ix) => ix,
             None => {
@@ -652,6 +677,7 @@ impl Linker {
                     node,
                     language: Some(Language::Go),
                     repo: f.repo.clone(),
+                    clause: o.package.clone(),
                     ..Module::default()
                 });
                 self.module_of.insert(key, ix);
@@ -660,7 +686,9 @@ impl Linker {
                         .then(|| dir.strip_prefix(root.as_str())?.strip_prefix('/'))
                         .flatten()
                 });
-                if let Some(path) = vendored {
+                if !importable {
+                    // Nothing outside can refer to it.
+                } else if let Some(path) = vendored {
                     self.go.insert((f.repo.clone(), path.to_string()), ix);
                 } else {
                     let owner = mods
@@ -687,10 +715,6 @@ impl Linker {
                 ix
             }
         };
-        // `x_test` lives beside `x` but nobody can import it.
-        if let Some(clause) = o.package.as_ref().filter(|c| !c.ends_with("_test")) {
-            self.modules[ix].clause.get_or_insert_with(|| clause.clone());
-        }
         for (i, s) in o.symbols.iter().enumerate().skip(1) {
             if s.owner.is_none() {
                 self.modules[ix].names.entry(s.name.clone()).or_insert(file + i as u32);
@@ -1245,4 +1269,9 @@ fn prefer<T>(all: &[T], local: impl Fn(&T) -> bool) -> Option<&T> {
         (None, _, [one]) => Some(one),
         _ => None,
     }
+}
+
+/// Go: `package x_test` beside `package x` is a package of its own that nobody can import.
+fn is_external_test(path: &str, clause: &str) -> bool {
+    clause.ends_with("_test") && path.ends_with("_test.go")
 }

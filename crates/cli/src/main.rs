@@ -23,7 +23,8 @@ fn main() -> ExitCode {
         // `cgraph hot | head` closes the pipe early. That is not an error.
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("cgraph: {e:#}");
+            // It may quote names from a repository.
+            eprintln!("cgraph: {}", render::safe_lines(&format!("{e:#}")));
             ExitCode::from(2)
         }
     }
