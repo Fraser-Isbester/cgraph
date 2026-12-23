@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use cgraph_core::contention::BranchWork;
-use cgraph_core::dag::Dag;
+use cgraph_core::dag::{Ancestry, Dag};
 use cgraph_core::flow::{self, Arrival};
 use cgraph_core::graph::{Adjacency, NodeIx, NodeKind};
 use cgraph_core::heat::{self, Heat};
@@ -15,6 +15,7 @@ use cgraph_core::partition::{self, Class, Partition};
 use cgraph_core::revert::{self, Reverts, Transition};
 use cgraph_core::{CommitIx, KeyIx};
 use cgraph_lang::link::{self, CodeGraph, ProjectFile, SourceFile, node_id};
+use cgraph_lang::outline::Language;
 use cgraph_store::{Commit, Oid, Repo, Snapshot, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -40,6 +41,11 @@ pub struct Event {
     /// From an unlanded branch rather than trunk.
     pub dev: bool,
     pub verb: Verb,
+    /// The symbol no longer exists anywhere, so the event stands with the closest thing
+    /// that contained it and still does.
+    pub gone: bool,
+    /// The change was in a file cgraph parses.
+    pub parsed: bool,
 }
 
 /// A trunk change to the number of symbols, for growth over time.
@@ -163,11 +169,24 @@ impl Model {
 
     /// Heat of each node by itself, as of a moment. Later events have not happened yet.
     pub fn heat(&self, as_of: i64, half_life: u32) -> Vec<Heat> {
+        self.heat_from(as_of, half_life, |_| true)
+    }
+
+    /// The same, from the events that `include` picks.
+    pub fn heat_from(
+        &self,
+        as_of: i64,
+        half_life: u32,
+        include: impl Fn(&Event) -> bool,
+    ) -> Vec<Heat> {
         let mut out = vec![Heat::default(); self.graph.nodes.len()];
         for e in &self.events {
             // Events are in time order.
             if e.time > as_of {
                 break;
+            }
+            if !include(e) {
+                continue;
             }
             let value = heat::breadth(heat::decay(as_of - e.time, half_life), e.breadth);
             let one =
@@ -298,13 +317,18 @@ fn build_repo(
         })
         .collect();
 
-    let on_trunk = |c: usize| partition.classes[c] == Class::Trunk;
-    let lineage = Lineage::new(changes.iter().enumerate().filter(|(c, _)| on_trunk(*c)).flat_map(
-        |(c, list)| {
-            let rank = dag.rank(c as CommitIx);
-            list.iter().filter_map(move |ch| ch.from.map(|from| Move { rank, from, to: ch.key }))
-        },
-    ));
+    let on_trunk = |c: CommitIx| partition.class(c) == Class::Trunk;
+    let ancestry = Ancestry::new(&dag, trunk);
+    let mut moves: Vec<Move> = Vec::new();
+    for (c, list) in changes.iter().enumerate() {
+        let commit = c as CommitIx;
+        let rank = dag.rank(commit);
+        let of = |ch: &Change| ch.from.map(|from| Move { rank, commit, from, to: ch.key });
+        moves.extend(list.iter().filter_map(of));
+    }
+    let lineage = Lineage::new(moves.iter().copied().filter(|m| on_trunk(m.commit)));
+    // Branches rename what trunk does not have yet.
+    let drafts = Lineage::new(moves);
 
     let transitions: Vec<Vec<Transition>> = changes
         .iter()
@@ -323,24 +347,43 @@ fn build_repo(
             out
         })
         .collect();
-    let reverts = revert::detect(&dag, &transitions, |c| on_trunk(c as usize));
+    let reverts = revert::detect(&dag, &ancestry, &transitions, on_trunk);
 
-    // Symbols that branches add: whatever the latest unlanded change to them left behind.
-    let mut dev_state: BTreeMap<KeyIx, (NodeKind, bool)> = BTreeMap::new();
-    for &c in dag.order() {
-        if partition.class(c) == Class::Dev {
-            for ch in &changes[c as usize] {
-                dev_state.insert(ch.key, (ch.kind, ch.new.is_some()));
+    // Unlanded commits per branch, oldest first, copies of another branch's work included.
+    let in_flight: Vec<Vec<CommitIx>> = heads
+        .iter()
+        .map(|head| {
+            let mut own = Vec::new();
+            dag.absorb(&mut partition.trunk.clone(), [head.tip], |c| {
+                if matches!(partition.class(c), Class::Dev | Class::Duplicate { .. }) {
+                    own.push(c);
+                }
+            });
+            own.sort_unstable_by_key(|&c| dag.rank(c));
+            own
+        })
+        .collect();
+
+    // Symbols that branches add: whatever each branch's latest change to them left behind.
+    // One branch deleting something does not take it away from another.
+    let mut added: BTreeMap<KeyIx, NodeKind> = BTreeMap::new();
+    for own in &in_flight {
+        let mut state: BTreeMap<KeyIx, Option<NodeKind>> = BTreeMap::new();
+        for ch in own.iter().flat_map(|&c| &changes[c as usize]) {
+            if let Some(from) = ch.from {
+                state.insert(from, None);
             }
+            state.insert(ch.key, ch.new.map(|_| ch.kind));
         }
+        added.extend(state.into_iter().filter_map(|(k, kind)| Some((k, kind?))));
     }
     let place = |key: KeyIx| {
         let (path, qual) = &keys[key as usize];
         node_id(&repo.name, path, qual)
     };
     let before = graph.nodes.len() as NodeIx;
-    for (&key, &(kind, exists)) in &dev_state {
-        if exists && graph.find(&place(key)).is_none() {
+    for (&key, &kind) in &added {
+        if graph.find(&place(key)).is_none() {
             let (path, qual) = &keys[key as usize];
             graph.pending(&repo.name, path, qual, kind);
         }
@@ -349,31 +392,75 @@ fn build_repo(
 
     let node_of: HashMap<KeyIx, NodeIx> =
         (0..keys.len() as KeyIx).filter_map(|k| graph.find(&place(k)).map(|n| (k, n))).collect();
-    let locate = |key: KeyIx, c: CommitIx| {
-        node_of.get(&lineage.resolve(key, dag.rank(c))).or_else(|| node_of.get(&key)).copied()
+    // What a commit called `key`, as it is called now, and whether that still exists.
+    let locate = |key: KeyIx, c: CommitIx| -> (KeyIx, Option<NodeIx>) {
+        let now = lineage.resolve(key, |m| !ancestry.has_seen(c, m));
+        if let Some(&n) = node_of.get(&now) {
+            return (now, Some(n));
+        }
+        let on_branch = (!on_trunk(c)).then(|| {
+            drafts.resolve(key, |m| {
+                if on_trunk(m) {
+                    !ancestry.has_seen(c, m)
+                } else {
+                    m != c && ancestry.has_seen(m, c)
+                }
+            })
+        });
+        (now, on_branch.and_then(|k| node_of.get(&k)).or_else(|| node_of.get(&key)).copied())
+    };
+    let key_of: HashMap<&(String, String), KeyIx> =
+        keys.iter().enumerate().map(|(i, k)| (k, i as KeyIx)).collect();
+    // The closest surviving container of something deleted.
+    let remains = |key: KeyIx, c: CommitIx| -> Option<NodeIx> {
+        let (path, _) = &keys[key as usize];
+        let file = match key_of.get(&(path.clone(), String::new())) {
+            Some(&file) => locate(file, c).1,
+            None => None,
+        };
+        let mut at = path.as_str();
+        file.or_else(|| graph.find(&node_id(&repo.name, at, ""))).or_else(|| {
+            loop {
+                at = at.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let found = graph.find(&node_id(&repo.name, at, ""));
+                if found.is_some() || at.is_empty() {
+                    return found;
+                }
+            }
+        })
     };
 
     let mut births = Vec::new();
-    let mut touched: HashMap<CommitIx, Vec<NodeIx>> = HashMap::new();
     let mut quiet_commits = 0;
+    // Moving code without changing it is not attention to that code.
+    let real = |ch: &&Change| ch.from.is_none() || ch.old != ch.new;
     for (c, list) in changes.iter().enumerate() {
         let class = partition.classes[c];
         if !class.counts() {
             continue;
         }
         let (ix, dev) = (c as CommitIx, class == Class::Dev);
-        // Moving code without changing it is not attention to that code.
-        let real = |ch: &&Change| ch.from.is_none() || ch.old != ch.new;
         let breadth = list.iter().filter(real).count() as u32;
         quiet_commits += u32::from(breadth == 0);
         for ch in list.iter().filter(real) {
-            let Some(node) = locate(ch.key, ix) else { continue };
+            let (now, found) = locate(ch.key, ix);
+            let gone = found.is_none();
+            let Some(node) = found.or_else(|| remains(now, ix)) else { continue };
             let time = commits[c].commit_time;
             let verb = verb(ch.old, ch.new);
-            events.push(Event { node, repo: repo_ix, commit: ix, time, breadth, dev, verb });
-            if dev {
-                touched.entry(ix).or_default().push(node);
-            }
+            let parsed = Language::of_path(&keys[ch.key as usize].0).is_some();
+            let commit = ix;
+            events.push(Event {
+                node,
+                repo: repo_ix,
+                commit,
+                time,
+                breadth,
+                dev,
+                verb,
+                gone,
+                parsed,
+            });
         }
         if !dev {
             let delta: i32 = list
@@ -392,24 +479,31 @@ fn build_repo(
         .iter()
         .zip(&repo.heads)
         .zip(&partition.squashed_as)
-        .map(|((head, stored), squashed_as)| {
-            let mut work = BranchWork { tip: head.tip, touched: BTreeMap::new() };
-            let mut ahead = 0;
-            let mut seen = partition.trunk.clone();
-            dag.absorb(&mut seen, [head.tip], |c| {
-                if partition.class(c) == Class::Dev {
-                    ahead += 1;
-                    for &n in touched.get(&c).into_iter().flatten() {
-                        work.touched.entry(n).or_default().push(c);
+        .zip(&in_flight)
+        .map(|(((head, stored), squashed_as), own)| {
+            let mut work = BranchWork { tip: head.tip, ..Default::default() };
+            for &c in own {
+                // A copy goes by the commit it is a copy of, so that branches which share a
+                // cherry-pick are seen to share it.
+                let known_as = match partition.class(c) {
+                    Class::Duplicate { of } => {
+                        work.copies.push(of);
+                        of
+                    }
+                    _ => c,
+                };
+                for ch in changes[c as usize].iter().filter(real) {
+                    if let Some(n) = locate(ch.key, c).1 {
+                        work.touched.entry(n).or_default().push(known_as);
                     }
                 }
-            });
+            }
             Branch {
                 name: stored.name.clone(),
                 tip: head.tip,
                 squashed_as: *squashed_as,
                 on_trunk: partition.trunk.contains(head.tip),
-                ahead,
+                ahead: own.len() as u32,
                 work,
             }
         })

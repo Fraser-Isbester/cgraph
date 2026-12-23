@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS repo (
   trunk_name TEXT NOT NULL DEFAULT '',
   trunk_pinned BOOLEAN NOT NULL DEFAULT FALSE,
   trunk      {blob},
+  boundary   {blob} NOT NULL DEFAULT '',
   published  BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE TABLE IF NOT EXISTS head (
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS commits (
   subject     TEXT NOT NULL,
   patch       {blob},
   boundary    BOOLEAN NOT NULL,
+  staged      BOOLEAN NOT NULL,
   UNIQUE (repo, oid)
 );
 CREATE TABLE IF NOT EXISTS symbol (

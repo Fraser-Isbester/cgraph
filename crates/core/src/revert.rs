@@ -1,6 +1,6 @@
 //! Reverts detected from content, never from commit messages.
 
-use crate::dag::Dag;
+use crate::dag::{Ancestry, Dag};
 use crate::{CommitIx, Digest, KeyIx};
 use std::collections::{HashMap, HashSet};
 
@@ -45,9 +45,11 @@ pub struct Reverts {
 
 /// Scan `commits` (any subset of the DAG, usually trunk) for undone work.
 ///
-/// `transitions[c]` lists what commit `c` changed.
+/// `transitions[c]` lists what commit `c` changed. A commit can only undo work it had seen:
+/// going back to an old state on one branch says nothing about a parallel one.
 pub fn detect(
     dag: &Dag,
+    ancestry: &Ancestry,
     transitions: &[Vec<Transition>],
     include: impl Fn(CommitIx) -> bool,
 ) -> Reverts {
@@ -55,7 +57,8 @@ pub fn detect(
     // Change set -> commits that made it and have not been undone, latest last.
     let mut open: HashMap<Vec<Transition>, Vec<CommitIx>> = HashMap::new();
     let mut was_revert: HashSet<CommitIx> = HashSet::new();
-    let mut past: HashMap<KeyIx, HashSet<Digest>> = HashMap::new();
+    // State a symbol was in -> commits that ended it.
+    let mut past: HashMap<(KeyIx, Digest), Vec<CommitIx>> = HashMap::new();
 
     for &c in dag.order() {
         let changes = &transitions[c as usize];
@@ -67,7 +70,10 @@ pub fn detect(
         let mut inverse: Vec<Transition> = changes.iter().map(|t| t.inverse()).collect();
         inverse.sort_unstable();
 
-        let undone = open.get_mut(&inverse).and_then(Vec::pop);
+        let undone = open.get_mut(&inverse).and_then(|made| {
+            let latest = made.iter().rposition(|&of| ancestry.has_seen(c, of))?;
+            Some(made.remove(latest))
+        });
         if let Some(of) = undone {
             let kind = if was_revert.contains(&of) { UndoKind::Reapply } else { UndoKind::Revert };
             if kind == UndoKind::Revert {
@@ -75,9 +81,13 @@ pub fn detect(
             }
             out.exact.push(Undo { by: c, of, kind });
         } else {
+            let been_there = |key, state| {
+                let ended: Option<&Vec<CommitIx>> = past.get(&(key, state));
+                ended.is_some_and(|by| by.iter().rev().any(|&e| ancestry.has_seen(c, e)))
+            };
             let mut restored: Vec<KeyIx> = forward
                 .iter()
-                .filter(|t| t.new.is_some_and(|n| past.get(&t.key).is_some_and(|p| p.contains(&n))))
+                .filter(|t| t.new.is_some_and(|n| been_there(t.key, n)))
                 .map(|t| t.key)
                 .collect();
             restored.dedup();
@@ -87,7 +97,7 @@ pub fn detect(
         }
         for t in &forward {
             if let Some(old) = t.old {
-                past.entry(t.key).or_default().insert(old);
+                past.entry((t.key, old)).or_default().push(c);
             }
         }
         open.entry(forward).or_default().push(c);
@@ -109,11 +119,24 @@ mod tests {
         Transition { key, old: opt(old), new: opt(new) }
     }
 
+    fn detect(dag: &Dag, history: &[Vec<Transition>]) -> Reverts {
+        super::detect(dag, &Ancestry::new(dag, None), history, |_| true)
+    }
+
+    #[test]
+    fn a_parallel_branch_has_nothing_to_undo() {
+        //   0 --- 1 (10 -> 11) --- 3
+        //    \--- 2 (11 -> 10) ---/      2 never saw 1
+        let dag = Dag::new(vec![vec![], vec![0], vec![0], vec![1, 2]], &[0, 1, 2, 3]).unwrap();
+        let history = [vec![t(1, 0, 10)], vec![t(1, 10, 11)], vec![t(1, 11, 10)], vec![]];
+        assert_eq!(detect(&dag, &history), Reverts::default());
+    }
+
     #[test]
     fn revert_then_reapply() {
         let history =
             [vec![t(1, 0, 10)], vec![t(1, 10, 11)], vec![t(1, 11, 10)], vec![t(1, 10, 11)]];
-        let r = detect(&line(4), &history, |_| true);
+        let r = detect(&line(4), &history);
         assert_eq!(
             r.exact,
             vec![
@@ -128,7 +151,7 @@ mod tests {
     fn partial_restoration_is_not_called_a_revert() {
         let history =
             [vec![t(1, 0, 10), t(2, 0, 20)], vec![t(1, 10, 11), t(2, 20, 21)], vec![t(1, 11, 10)]];
-        let r = detect(&line(3), &history, |_| true);
+        let r = detect(&line(3), &history);
         assert!(r.exact.is_empty());
         assert_eq!(r.partial, vec![(2, vec![1])]);
     }
@@ -136,7 +159,7 @@ mod tests {
     #[test]
     fn intervening_edit_blocks_an_exact_match() {
         let history = [vec![t(1, 1, 2)], vec![t(1, 2, 3)], vec![t(1, 3, 1)]];
-        let r = detect(&line(3), &history, |_| true);
+        let r = detect(&line(3), &history);
         assert!(r.exact.is_empty());
         assert_eq!(r.partial, vec![(2, vec![1])]);
     }

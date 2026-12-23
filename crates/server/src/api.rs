@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
 
+const GENERATION: header::HeaderName = header::HeaderName::from_static("x-cgraph-generation");
 const MAX_ROWS: usize = 1_000;
 pub const MAP_NODES: usize = 6_000;
 pub const HISTORY_ROWS: usize = 60;
@@ -89,9 +90,12 @@ async fn answer<T: Serialize + Send + 'static>(
     app: Arc<App>,
     view: impl FnOnce(&Model) -> Result<T, Failure> + Send + 'static,
 ) -> Result<Response, Failure> {
-    let model = app.model();
+    let (generation, model) = app.model();
     let work = move || view(&model).map(|v| json(StatusCode::OK, &v));
-    tokio::task::spawn_blocking(work).await.map_err(|_| Failure::Internal)?
+    let mut response = tokio::task::spawn_blocking(work).await.map_err(|_| Failure::Internal)??;
+    // Lets a page tell whether what it holds is older than the first event it hears.
+    response.headers_mut().insert(GENERATION, generation.into());
+    Ok(response)
 }
 
 type Reply = Result<Response, Failure>;

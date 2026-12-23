@@ -6,10 +6,11 @@
 //!
 //! Two operations change a repository, and each is one transaction:
 //!
-//! 1. [`Store::append`] adds commits, parents before children. A crash between batches
-//!    leaves a store that is behind but consistent, and the next run carries on from it.
-//! 2. [`Store::publish`] moves the branch tips, swaps the file snapshot and drops
-//!    unreachable commits, all at once. Readers see the old state or the new one.
+//! 1. [`Store::append`] stages commits, parents before children. Readers do not see them. A
+//!    crash between batches loses nothing: the next run carries on from what is staged.
+//! 2. [`Store::publish`] reveals staged commits, moves the branch tips, swaps the file
+//!    snapshot and drops unreachable commits, all at once. Readers see the old state or the
+//!    new one.
 
 mod sqlite;
 pub use sqlite::Sqlite;
@@ -28,7 +29,7 @@ use std::fmt;
 use std::path::Path;
 
 /// Bump on any change to the tables.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// A git object id (SHA-1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -105,6 +106,8 @@ pub struct Repo {
     /// Trunk was named by the user and stays so until they say otherwise.
     pub trunk_pinned: bool,
     pub trunk: Option<Oid>,
+    /// Where git's own shallow file cut history off, sorted. Empty for a full clone.
+    pub boundary: Vec<Oid>,
     pub heads: Vec<Head>,
 }
 
@@ -124,6 +127,12 @@ pub struct Publication {
     pub removed_files: Vec<String>,
     /// Commits no ref reaches any more.
     pub pruned: Vec<Oid>,
+    /// Commits readers already see whose facts are different now, because a shallow clone
+    /// was deepened or cut shorter.
+    pub replaced: Vec<Commit>,
+    /// The commits were staged under this other name. They take the place of whatever
+    /// `repo.name` held, which is how a rebuild stays invisible until it is finished.
+    pub staged_as: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,10 +154,10 @@ pub trait Store: Send {
     fn lock(&self) -> Result<Box<dyn Guard>>;
     /// Published repositories, by name.
     fn repos(&mut self) -> Result<Vec<Repo>>;
-    /// Every stored commit and whether it is a shallow boundary.
+    /// Every stored commit, staged ones included, and whether it is a shallow boundary.
     fn commit_ids(&mut self, repo: &str) -> Result<HashMap<Oid, bool>>;
     fn file_ids(&mut self, repo: &str) -> Result<BTreeMap<String, Oid>>;
-    /// Store a batch atomically, replacing commits already present.
+    /// Stage a batch of commits that are not stored yet.
     fn append(&mut self, repo: &str, commits: &[Commit]) -> Result<()>;
     fn publish(&mut self, publication: &Publication) -> Result<()>;
     fn load(&mut self, repo: &str) -> Result<Option<Snapshot>>;
@@ -191,9 +200,11 @@ impl Snapshot {
         let mut feed = |part: String| {
             h.update(&(part.len() as u64).to_le_bytes()).update(part.as_bytes());
         };
-        let Repo { name, location: _, extractor, trunk_name, trunk_pinned, trunk, heads } =
+        let Repo { name, location: _, extractor, trunk_name, trunk_pinned, trunk, boundary, heads } =
             &self.repo;
-        feed(format!("{name:?} {extractor} {trunk_name:?} {trunk_pinned} {trunk:?} {heads:?}"));
+        feed(format!(
+            "{name:?} {extractor} {trunk_name:?} {trunk_pinned} {trunk:?} {boundary:?} {heads:?}"
+        ));
         self.commits.iter().for_each(|c| feed(format!("{c:?}")));
         self.files.iter().for_each(|f| feed(format!("{f:?}")));
         let mut out = [0; 16];

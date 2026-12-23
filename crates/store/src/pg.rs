@@ -73,6 +73,90 @@ fn ensure_repo(tx: &mut impl GenericClient, name: &str) -> Result<i64> {
     Ok(tx.query_one("SELECT id FROM repo WHERE name = $1", &[&name])?.get(0))
 }
 
+fn insert_commits(
+    tx: &mut impl GenericClient,
+    repo: i64,
+    commits: &[Commit],
+    staged: bool,
+) -> Result<()> {
+    // Row-at-a-time inserts cost a round trip each, so everything goes in as arrays.
+    let oids: Vec<&[u8]> = commits.iter().map(|c| &c.oid.0[..]).collect();
+    tx.execute("DELETE FROM commits WHERE repo = $1 AND oid = ANY($2)", &[&repo, &oids])?;
+    let parents: Vec<Vec<u8>> = commits.iter().map(|c| pack(&c.parents)).collect();
+    let authors: Vec<String> = commits.iter().map(|c| c.author.clone()).collect();
+    let emails: Vec<String> = commits.iter().map(|c| c.email.clone()).collect();
+    let author_times: Vec<i64> = commits.iter().map(|c| c.author_time).collect();
+    let commit_times: Vec<i64> = commits.iter().map(|c| c.commit_time).collect();
+    let subjects: Vec<String> = commits.iter().map(|c| c.subject.clone()).collect();
+    let patches: Vec<Option<Vec<u8>>> =
+        commits.iter().map(|c| c.patch.map(|d| digest_bytes(d).to_vec())).collect();
+    let boundaries: Vec<bool> = commits.iter().map(|c| c.boundary).collect();
+    let rows = tx.query(
+        "INSERT INTO commits (repo, oid, parents, author, email, author_time, commit_time, \
+         subject, patch, boundary, staged) SELECT $1, u.*, $11 FROM UNNEST($2::bytea[], $3::bytea[], \
+         $4::text[], $5::text[], $6::bigint[], $7::bigint[], $8::text[], $9::bytea[], \
+         $10::boolean[]) AS u RETURNING oid, id",
+        &[
+            &repo,
+            &oids,
+            &parents,
+            &authors,
+            &emails,
+            &author_times,
+            &commit_times,
+            &subjects,
+            &patches,
+            &boundaries,
+            &staged,
+        ],
+    )?;
+    let ids: HashMap<Oid, i64> =
+        rows.iter().map(|r| Ok((Oid::from_slice(r.get(0))?, r.get(1)))).collect::<Result<_>>()?;
+
+    let mut wanted: Vec<(&str, &str)> = Vec::new();
+    for ch in commits.iter().flat_map(|c| &c.changes) {
+        wanted.push((&ch.path, &ch.qual));
+        wanted.extend(ch.from.iter().map(|(p, q)| (p.as_str(), q.as_str())));
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    let (paths, quals): (Vec<&str>, Vec<&str>) = wanted.into_iter().unzip();
+    tx.execute(
+        "INSERT INTO symbol (repo, path, qual) SELECT $1, * FROM UNNEST($2::text[], \
+         $3::text[]) ON CONFLICT DO NOTHING",
+        &[&repo, &paths, &quals],
+    )?;
+    let symbols: HashMap<(String, String), i64> = tx
+        .query(
+            "SELECT s.path, s.qual, s.id FROM symbol s JOIN UNNEST($2::text[], $3::text[]) \
+             AS w(path, qual) ON s.path = w.path AND s.qual = w.qual WHERE s.repo = $1",
+            &[&repo, &paths, &quals],
+        )?
+        .iter()
+        .map(|r| ((r.get(0), r.get(1)), r.get(2)))
+        .collect();
+
+    let (mut commit_ids, mut syms, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
+    let mut froms: Vec<Option<i64>> = Vec::new();
+    let (mut olds, mut news) = (Vec::new(), Vec::new());
+    for c in commits {
+        for ch in &c.changes {
+            commit_ids.push(ids[&c.oid]);
+            syms.push(symbols[&(ch.path.clone(), ch.qual.clone())]);
+            kinds.push(ch.kind.name());
+            froms.push(ch.from.as_ref().map(|f| symbols[f]));
+            olds.push(ch.old.map(|d| digest_bytes(d).to_vec()));
+            news.push(ch.new.map(|d| digest_bytes(d).to_vec()));
+        }
+    }
+    tx.execute(
+        "INSERT INTO change SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], \
+         $4::bigint[], $5::bytea[], $6::bytea[])",
+        &[&commit_ids, &syms, &kinds, &froms, &olds, &news],
+    )?;
+    Ok(())
+}
+
 fn digest(bytes: Option<Vec<u8>>) -> Result<Option<u128>> {
     bytes.map(|b| digest_from(&b)).transpose()
 }
@@ -89,7 +173,8 @@ fn read_repo(c: &mut impl GenericClient, id: i64) -> Result<Repo> {
     // Sorted here rather than in SQL: collation must not leak into digests.
     heads.sort();
     let r = c.query_one(
-        "SELECT name, location, extractor, trunk_name, trunk, trunk_pinned FROM repo WHERE id = $1",
+        "SELECT name, location, extractor, trunk_name, trunk, trunk_pinned, boundary FROM repo \
+         WHERE id = $1",
         &[&id],
     )?;
     Ok(Repo {
@@ -99,6 +184,7 @@ fn read_repo(c: &mut impl GenericClient, id: i64) -> Result<Repo> {
         trunk_name: r.get(3),
         trunk: r.get::<_, Option<&[u8]>>(4).map(Oid::from_slice).transpose()?,
         trunk_pinned: r.get(5),
+        boundary: unpack(r.get(6))?,
         heads,
     })
 }
@@ -146,94 +232,23 @@ impl Store for Postgres {
     fn append(&mut self, repo: &str, commits: &[Commit]) -> Result<()> {
         let mut tx = self.client.transaction()?;
         let id = ensure_repo(&mut tx, repo)?;
-
-        // Row-at-a-time inserts cost a round trip each, so everything goes in as arrays.
-        let oids: Vec<&[u8]> = commits.iter().map(|c| &c.oid.0[..]).collect();
-        tx.execute("DELETE FROM commits WHERE repo = $1 AND oid = ANY($2)", &[&id, &oids])?;
-        let parents: Vec<Vec<u8>> = commits.iter().map(|c| pack(&c.parents)).collect();
-        let authors: Vec<String> = commits.iter().map(|c| c.author.clone()).collect();
-        let emails: Vec<String> = commits.iter().map(|c| c.email.clone()).collect();
-        let author_times: Vec<i64> = commits.iter().map(|c| c.author_time).collect();
-        let commit_times: Vec<i64> = commits.iter().map(|c| c.commit_time).collect();
-        let subjects: Vec<String> = commits.iter().map(|c| c.subject.clone()).collect();
-        let patches: Vec<Option<Vec<u8>>> =
-            commits.iter().map(|c| c.patch.map(|d| digest_bytes(d).to_vec())).collect();
-        let boundaries: Vec<bool> = commits.iter().map(|c| c.boundary).collect();
-        let rows = tx.query(
-            "INSERT INTO commits (repo, oid, parents, author, email, author_time, commit_time, \
-             subject, patch, boundary) SELECT $1, * FROM UNNEST($2::bytea[], $3::bytea[], \
-             $4::text[], $5::text[], $6::bigint[], $7::bigint[], $8::text[], $9::bytea[], \
-             $10::boolean[]) RETURNING oid, id",
-            &[
-                &id,
-                &oids,
-                &parents,
-                &authors,
-                &emails,
-                &author_times,
-                &commit_times,
-                &subjects,
-                &patches,
-                &boundaries,
-            ],
-        )?;
-        let ids: HashMap<Oid, i64> = rows
-            .iter()
-            .map(|r| Ok((Oid::from_slice(r.get(0))?, r.get(1))))
-            .collect::<Result<_>>()?;
-
-        let mut wanted: Vec<(&str, &str)> = Vec::new();
-        for ch in commits.iter().flat_map(|c| &c.changes) {
-            wanted.push((&ch.path, &ch.qual));
-            wanted.extend(ch.from.iter().map(|(p, q)| (p.as_str(), q.as_str())));
-        }
-        wanted.sort_unstable();
-        wanted.dedup();
-        let (paths, quals): (Vec<&str>, Vec<&str>) = wanted.into_iter().unzip();
-        tx.execute(
-            "INSERT INTO symbol (repo, path, qual) SELECT $1, * FROM UNNEST($2::text[], \
-             $3::text[]) ON CONFLICT DO NOTHING",
-            &[&id, &paths, &quals],
-        )?;
-        let symbols: HashMap<(String, String), i64> = tx
-            .query(
-                "SELECT s.path, s.qual, s.id FROM symbol s JOIN UNNEST($2::text[], $3::text[]) \
-                 AS w(path, qual) ON s.path = w.path AND s.qual = w.qual WHERE s.repo = $1",
-                &[&id, &paths, &quals],
-            )?
-            .iter()
-            .map(|r| ((r.get(0), r.get(1)), r.get(2)))
-            .collect();
-
-        let (mut commit_ids, mut syms, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
-        let mut froms: Vec<Option<i64>> = Vec::new();
-        let (mut olds, mut news) = (Vec::new(), Vec::new());
-        for c in commits {
-            for ch in &c.changes {
-                commit_ids.push(ids[&c.oid]);
-                syms.push(symbols[&(ch.path.clone(), ch.qual.clone())]);
-                kinds.push(ch.kind.name());
-                froms.push(ch.from.as_ref().map(|f| symbols[f]));
-                olds.push(ch.old.map(|d| digest_bytes(d).to_vec()));
-                news.push(ch.new.map(|d| digest_bytes(d).to_vec()));
-            }
-        }
-        tx.execute(
-            "INSERT INTO change SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], \
-             $4::bigint[], $5::bytea[], $6::bytea[])",
-            &[&commit_ids, &syms, &kinds, &froms, &olds, &news],
-        )?;
+        insert_commits(&mut tx, id, commits, true)?;
         tx.commit()?;
         Ok(())
     }
 
     fn publish(&mut self, p: &Publication) -> Result<()> {
         let mut tx = self.client.transaction()?;
+        if let Some(staged_as) = &p.staged_as {
+            ensure_repo(&mut tx, staged_as)?;
+            tx.execute("DELETE FROM repo WHERE name = $1", &[&p.repo.name])?;
+            tx.execute("UPDATE repo SET name = $2 WHERE name = $1", &[staged_as, &p.repo.name])?;
+        }
         let id = ensure_repo(&mut tx, &p.repo.name)?;
         let trunk = p.repo.trunk.map(|o| o.0.to_vec());
         tx.execute(
             "UPDATE repo SET location = $2, extractor = $3, trunk_name = $4, trunk = $5, \
-             trunk_pinned = $6, published = TRUE WHERE id = $1",
+             trunk_pinned = $6, boundary = $7, published = TRUE WHERE id = $1",
             &[
                 &id,
                 &p.repo.location,
@@ -241,6 +256,7 @@ impl Store for Postgres {
                 &p.repo.trunk_name,
                 &trunk,
                 &p.repo.trunk_pinned,
+                &pack(&p.repo.boundary),
             ],
         )?;
         tx.execute("DELETE FROM head WHERE repo = $1", &[&id])?;
@@ -266,6 +282,8 @@ impl Store for Postgres {
         }
         let pruned: Vec<&[u8]> = p.pruned.iter().map(|o| &o.0[..]).collect();
         tx.execute("DELETE FROM commits WHERE repo = $1 AND oid = ANY($2)", &[&id, &pruned])?;
+        insert_commits(&mut tx, id, &p.replaced, false)?;
+        tx.execute("UPDATE commits SET staged = FALSE WHERE repo = $1 AND staged", &[&id])?;
         tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'", &[])?;
         tx.commit()?;
         Ok(())
@@ -287,7 +305,7 @@ impl Store for Postgres {
         let mut index = HashMap::new();
         for r in tx.query(
             "SELECT id, oid, parents, author, email, author_time, commit_time, subject, patch, \
-             boundary FROM commits WHERE repo = $1 ORDER BY oid",
+             boundary FROM commits WHERE repo = $1 AND NOT staged ORDER BY oid",
             &[&id],
         )? {
             index.insert(r.get::<_, i64>(0), commits.len());
@@ -311,7 +329,7 @@ impl Store for Postgres {
             .collect();
         for r in tx.query(
             "SELECT ch.commit_id, ch.symbol, ch.kind, ch.from_symbol, ch.old, ch.new \
-             FROM commits c JOIN change ch ON ch.commit_id = c.id WHERE c.repo = $1",
+             FROM commits c JOIN change ch ON ch.commit_id = c.id WHERE c.repo = $1 AND NOT c.staged",
             &[&id],
         )? {
             let (path, qual) = symbols[&r.get::<_, i64>(1)].clone();
@@ -343,8 +361,9 @@ impl Store for Postgres {
 
     fn remove(&mut self, repo: &str) -> Result<()> {
         let mut tx = self.client.transaction()?;
-        tx.execute("DELETE FROM repo WHERE name = $1", &[&repo])?;
-        tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'", &[])?;
+        if tx.execute("DELETE FROM repo WHERE name = $1", &[&repo])? > 0 {
+            tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'", &[])?;
+        }
         tx.commit()?;
         Ok(())
     }

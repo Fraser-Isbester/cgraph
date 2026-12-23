@@ -2,8 +2,13 @@
 
 const isStatic = document.documentElement.hasAttribute("data-static");
 
+// The oldest index anything on the page came from.
+let loaded = Infinity;
+
 async function get(url) {
   const response = await fetch(url);
+  const generation = response.headers.get("x-cgraph-generation");
+  if (generation !== null) loaded = Math.min(loaded, Number(generation));
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.error ?? `${response.status} ${response.statusText}`);
@@ -23,7 +28,7 @@ const live = {
   contention: () => get("api/contention"),
   coupling: () => get("api/coupling?limit=60"),
   reverts: () => get("api/reverts?limit=60"),
-  /** Calls back on every publication after the first; reports connection state. */
+  /** Calls back whenever the index is not the one last shown; reports connection state. */
   follow(onTick, onState) {
     const events = new EventSource("api/events");
     let seen = null;
@@ -31,7 +36,8 @@ const live = {
     events.onerror = () => onState(false);
     events.onmessage = (e) => {
       const tick = JSON.parse(e.data);
-      if (seen !== null && tick.generation !== seen) onTick(tick);
+      // The first event says where things stand, which may be past what the page loaded.
+      if (tick.generation !== (seen ?? loaded)) onTick(tick);
       seen = tick.generation;
     };
   },
@@ -54,18 +60,17 @@ const exported = {
     return rows.filter((r) => r.id.toLowerCase().includes(needle)).slice(0, limit);
   },
   async detail(id) {
-    const { nodes } = await file("map");
-    const at = nodes.findIndex((n) => n.id === id);
+    const at = (await file("ids")).indexOf(id);
     if (at < 0) throw new Error("This export has no details for that node.");
     return (await file(`detail-${Math.floor(at / SHARD)}`))[id];
   },
   source: async () => { throw new Error("Source is not part of an export."); },
   async search(q) {
     const needle = q.toLowerCase();
-    const { nodes } = await file("map");
-    const hits = nodes.filter((n) => n.id.toLowerCase().includes(needle));
-    const rank = (n) => (n.name.toLowerCase() === needle ? 0 : n.name.toLowerCase().includes(needle) ? 1 : 2);
-    return hits.sort((a, b) => rank(a) - rank(b) || a.id.length - b.id.length).slice(0, 12).map((n) => n.id);
+    const hits = (await file("ids")).filter((id) => id.toLowerCase().includes(needle));
+    const name = (id) => id.toLowerCase().split(/::|\//).pop();
+    const rank = (id) => (name(id) === needle ? 0 : name(id).includes(needle) ? 1 : 2);
+    return hits.sort((a, b) => rank(a) - rank(b) || a.length - b.length).slice(0, 12);
   },
   timeline: () => file("timeline"),
   contention: () => file("contention"),

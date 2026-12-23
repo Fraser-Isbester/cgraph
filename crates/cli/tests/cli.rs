@@ -205,8 +205,49 @@ fn repositories_fuse() {
     assert!(text.contains("m.go::main"), "{text}");
 }
 
+/// `-C` is "as if started there" for every path on the line, not only the repository.
+#[test]
+fn starting_elsewhere_moves_every_relative_path() {
+    let r = sample();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let dir = r.dir.path();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let run = |args: &[&str]| {
+        ok(cgraph(elsewhere.path(), &[&["-C", dir.to_str().unwrap()], args].concat()))
+    };
+    run(&["--db", "here.db", "index", &format!("../{name}")]);
+    assert!(run(&["--db", "here.db", "hot"]).contains("core"));
+    assert!(dir.join("here.db").exists());
+    run(&["export", "site"]);
+    assert!(dir.join("site/index.html").exists());
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn in_flight_tells_repositories_apart() {
+    let (a, b) = (sample(), Repo::new());
+    let text = "def other():\n    return 1\n";
+    b.commit("trunk", &[("b.py", text)], "b", T);
+    // The same branch name, landed here and active there.
+    b.commit("feature", &[], "nothing", T + 60);
+    let paths = [a.dir.path().to_str().unwrap(), b.dir.path().to_str().unwrap()];
+    let db = a.dir.path().join("both.db");
+    ok(cgraph(a.dir.path(), &["--db", db.to_str().unwrap(), "index", paths[0], paths[1]]));
+    let ask = json!({ "name": "in_flight", "arguments": {} });
+    let got = mcp_with(&a, &["--db", db.to_str().unwrap()], &[modern(1, "tools/call", ask)]);
+    let name = a.dir.path().file_name().unwrap().to_str().unwrap();
+    let text = text_of(&got[0]);
+    assert!(text.contains(&format!("{name}:feature")), "{text}");
+    assert_eq!(text.matches("commits ahead").count(), 1, "{text}");
+}
+
 fn mcp(r: &Repo, messages: &[Value]) -> Vec<Value> {
+    mcp_with(r, &[], messages)
+}
+
+fn mcp_with(r: &Repo, args: &[&str], messages: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cgraph"))
+        .args(args)
         .arg("mcp")
         .current_dir(r.dir.path())
         .env_remove("CGRAPH_DB")

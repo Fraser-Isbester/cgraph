@@ -317,7 +317,7 @@ export class GraphView {
     const life = this.halfLife * 86400;
     for (const [node, time, weight, dev] of events) {
       if (time > when) break;
-      const value = (weight / 1000) * Math.pow(2, -(when - time) / life);
+      const value = (weight / 1e6) * Math.pow(2, -(when - time) / life);
       if (dev) delta[node] += value; else ci[node] += value;
     }
     return [ci, delta];

@@ -2,7 +2,7 @@
 
 use crate::diff::{self, OutlineCache};
 use crate::git::{self, oid, raw};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cgraph_lang::manifest;
 use cgraph_lang::outline::EXTRACTOR_VERSION;
 use cgraph_store::{File, Head, Oid, Publication, Repo, Store};
@@ -54,11 +54,21 @@ pub fn index(
     let repo = git::open(path)?;
     git::check_supported(&repo)?;
     let name = options.name.clone().unwrap_or_else(|| git::default_name(&repo));
+    if name.is_empty() || name.contains([':', '/']) {
+        bail!("{name:?} cannot be a repository name: ids are written `name:path`");
+    }
     let _guard = store.lock()?;
 
     let stored = store.repos()?.into_iter().find(|r| r.name == name);
-    if options.rebuild || stored.as_ref().is_some_and(|r| r.extractor != EXTRACTOR_VERSION) {
-        store.remove(&name)?;
+    let rebuild =
+        options.rebuild || stored.as_ref().is_some_and(|r| r.extractor != EXTRACTOR_VERSION);
+    // A rebuild is staged under a name nobody can choose, so that readers keep the old
+    // index until the new one is whole.
+    let staged_as = rebuild.then(|| format!("{name}:rebuild"));
+    let at = staged_as.as_ref().unwrap_or(&name);
+    if rebuild {
+        // Left behind by a rebuild that did not finish.
+        store.remove(at)?;
     }
     let trunk = match options.trunk.as_deref() {
         Some("auto") => None,
@@ -68,29 +78,48 @@ pub fn index(
     let refs = git::refs(&repo, trunk.as_deref())?;
     let boundary = git::shallow_boundary(&repo)?;
 
-    let mut known = store.commit_ids(&name)?;
-    // A clone that has been deepened can now say what its old edge commits changed.
-    known.retain(|id, was_boundary| !*was_boundary || boundary.contains(id));
+    let present = store.commit_ids(at)?;
+    // What an edge commit changed becomes known when a clone is deepened, and unknown when
+    // a shallow fetch cuts history off at a commit that used to be whole.
+    let mut known = present.clone();
+    known.retain(|id, was_boundary| *was_boundary == boundary.contains(id));
 
     let tips: Vec<Oid> = refs.trunk.into_iter().chain(refs.tips.keys().copied()).collect();
     let (fresh, reachable) = walk(&repo, &tips, &known, &boundary)?;
-    append(store, &repo, &name, &boundary, &fresh, progress)?;
+    if !options.rebuild
+        && let Some(stored) = &stored
+    {
+        let shared = present.is_empty() || reachable.iter().any(|id| present.contains_key(id));
+        check_same_repository(stored, &repo, rebuild || shared)?;
+    }
+    // Readers already see some of the commits whose facts changed. Those wait for the
+    // publication.
+    let (altered, new): (Vec<Oid>, Vec<Oid>) =
+        fresh.iter().partition(|id| present.contains_key(*id));
+    append(store, &repo, at, &boundary, &new, progress)?;
+    let cache = OutlineCache::default();
+    let replaced =
+        with_repo(repo.path(), &altered, |r, id| diff::commit(r, &cache, &boundary, *id))?;
 
+    let mut edge: Vec<Oid> = boundary.iter().copied().collect();
+    edge.sort_unstable();
     let heads = heads(&repo, &refs)?;
     let record = Repo {
         name: name.clone(),
-        location: repo.workdir().unwrap_or(repo.path()).display().to_string(),
+        location: location(&repo),
         extractor: EXTRACTOR_VERSION,
         trunk_name: refs.trunk_name.clone(),
         trunk_pinned: trunk.is_some(),
         trunk: refs.trunk,
+        boundary: edge,
         heads,
     };
-    let (changed_files, removed_files) = snapshot(&repo, refs.trunk, &store.file_ids(&name)?)?;
+    let (changed_files, removed_files) = snapshot(&repo, refs.trunk, &store.file_ids(at)?)?;
     let pruned: Vec<Oid> =
-        store.commit_ids(&name)?.into_keys().filter(|id| !reachable.contains(id)).collect();
+        store.commit_ids(at)?.into_keys().filter(|id| !reachable.contains(id)).collect();
 
-    let unchanged = stored.as_ref() == Some(&record)
+    let unchanged = !rebuild
+        && stored.as_ref() == Some(&record)
         && fresh.is_empty()
         && pruned.is_empty()
         && changed_files.is_empty()
@@ -109,9 +138,40 @@ pub fn index(
         elapsed: started.elapsed(),
     };
     if !unchanged {
-        store.publish(&Publication { repo: record, changed_files, removed_files, pruned })?;
+        store.publish(&Publication {
+            repo: record,
+            changed_files,
+            removed_files,
+            pruned,
+            replaced,
+            staged_as,
+        })?;
     }
     Ok(Report { elapsed: started.elapsed(), ..report })
+}
+
+fn location(repo: &Repository) -> String {
+    repo.workdir().unwrap_or(repo.path()).display().to_string()
+}
+
+/// Two repositories in directories of the same name would take turns replacing each other
+/// in a shared index. One repository that was moved, or cloned again, may carry on.
+fn check_same_repository(stored: &Repo, repo: &Repository, shares_history: bool) -> Result<()> {
+    if stored.location == location(repo) && shares_history {
+        return Ok(());
+    }
+    let other = Repository::open(&stored.location).ok();
+    let real = |r: &Repository| r.commondir().canonicalize().ok();
+    let same = other.as_ref().is_some_and(|o| real(o) == real(repo));
+    if same || (other.is_none() && shares_history) {
+        return Ok(());
+    }
+    bail!(
+        "this index already has a repository called {:?}, from {}. Give this one another name \
+         with `--name`, or replace that one with `--rebuild`",
+        stored.name,
+        stored.location
+    )
 }
 
 /// Commits to read (parents first) and every reachable commit.
@@ -191,9 +251,10 @@ fn with_repo<T: Sync, U: Send>(
 /// left trunk.
 fn heads(repo: &Repository, refs: &git::Refs) -> Result<Vec<Head>> {
     let tips: Vec<(&Oid, &Vec<String>)> = refs.tips.iter().collect();
+    let cache = OutlineCache::default();
     let mut heads = with_repo(repo.path(), &tips, |repo, (tip, names)| {
         let squash_patch = match refs.trunk {
-            Some(trunk) if trunk != **tip => squash_patch(repo, trunk, **tip)?,
+            Some(trunk) if trunk != **tip => squash_patch(repo, &cache, trunk, **tip)?,
             _ => None,
         };
         Ok(Head { name: names.join(", "), oid: **tip, squash_patch })
@@ -202,7 +263,12 @@ fn heads(repo: &Repository, refs: &git::Refs) -> Result<Vec<Head>> {
     Ok(heads)
 }
 
-fn squash_patch(repo: &Repository, trunk: Oid, tip: Oid) -> Result<Option<u128>> {
+fn squash_patch(
+    repo: &Repository,
+    cache: &OutlineCache,
+    trunk: Oid,
+    tip: Oid,
+) -> Result<Option<u128>> {
     let base = match repo.merge_base(raw(trunk), raw(tip)) {
         Ok(b) => b,
         // Unrelated histories have no branch point to compare with.
@@ -213,7 +279,7 @@ fn squash_patch(repo: &Repository, trunk: Oid, tip: Oid) -> Result<Option<u128>>
         return Ok(None);
     }
     let (base, tip) = (repo.find_commit(base)?.tree()?, repo.find_commit(raw(tip))?.tree()?);
-    diff::patch_identity(repo, Some(&base), &tip)
+    diff::squashed(repo, cache, &base, &tip)
 }
 
 fn snapshot(
@@ -255,7 +321,10 @@ pub fn is_stale(stored: &Repo) -> Result<bool> {
     let stored_tips: BTreeMap<Oid, &str> =
         stored.heads.iter().map(|h| (h.oid, h.name.as_str())).collect();
     let tips: BTreeMap<Oid, String> = refs.tips.iter().map(|(o, n)| (*o, n.join(", "))).collect();
+    let mut boundary: Vec<Oid> = git::shallow_boundary(&repo)?.into_iter().collect();
+    boundary.sort_unstable();
     Ok(refs.trunk != stored.trunk
+        || boundary != stored.boundary
         || refs.trunk_name != stored.trunk_name
         || tips.len() != stored_tips.len()
         || tips.iter().any(|(o, n)| stored_tips.get(o) != Some(&n.as_str())))

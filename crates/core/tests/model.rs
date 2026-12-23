@@ -1,6 +1,6 @@
 //! Oracle tests: the core against naive restatements of its own definitions.
 
-use cgraph_core::dag::{Dag, DagError};
+use cgraph_core::dag::{Ancestry, Dag, DagError};
 use cgraph_core::graph::{Adjacency, Direction, EdgeKind, EdgeSet, Provenance};
 use cgraph_core::heat::{self, ONE};
 use cgraph_core::lineage::{Lineage, Move};
@@ -30,6 +30,25 @@ fn naive_reach(parents: &[Vec<u32>], from: u32) -> BTreeSet<u32> {
         out.extend(naive_reach(parents, p));
     }
     out
+}
+
+/// Every pair in every 5-commit history, measured against every chain and against none.
+#[test]
+fn ancestry_is_reachability_on_every_small_history() {
+    const N: u32 = 5;
+    for parents in all_dags(N) {
+        let dag = Dag::new(parents.clone(), &[0; N as usize]).unwrap();
+        let reach: Vec<_> = (0..N).map(|c| naive_reach(&parents, c)).collect();
+        for main in (0..N).map(Some).chain([None]) {
+            let ancestry = Ancestry::new(&dag, main);
+            for c in 0..N {
+                for a in 0..N {
+                    let expect = reach[c as usize].contains(&a);
+                    assert_eq!(ancestry.has_seen(c, a), expect, "{parents:?} {main:?} {c} {a}");
+                }
+            }
+        }
+    }
 }
 
 /// Exhaustive over every 5-commit history, trunk position, second head, and an assignment
@@ -188,7 +207,7 @@ proptest! {
         let moves: Vec<Move> = raw
             .iter()
             .enumerate()
-            .map(|(i, &(from, to))| Move { rank: i as u32, from, to })
+            .map(|(i, &(from, to))| Move { rank: i as u32, commit: i as u32, from, to })
             .collect();
         let mut expect = key;
         for m in moves.iter().filter(|m| m.rank > at) {
@@ -196,7 +215,7 @@ proptest! {
                 expect = m.to;
             }
         }
-        prop_assert_eq!(Lineage::new(moves).resolve(key, at), expect);
+        prop_assert_eq!(Lineage::new(moves).resolve(key, |m| m > at), expect);
     }
 
     /// Undoing a random history backwards, commit by commit, is seen as exactly that.
@@ -215,7 +234,7 @@ proptest! {
         history.extend(undo);
         let parents = (0..history.len() as u32).map(|i| i.checked_sub(1).into_iter().collect()).collect();
         let dag = Dag::new(parents, &vec![0; history.len()]).unwrap();
-        let got = detect(&dag, &history, |_| true);
+        let got = detect(&dag, &Ancestry::new(&dag, None), &history, |_| true);
         prop_assert_eq!(got.exact.len(), n);
         for u in got.exact {
             prop_assert_eq!((u.by + u.of) as usize, 2 * n - 1);

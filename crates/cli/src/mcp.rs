@@ -435,13 +435,18 @@ fn in_flight(m: &Model, filter: &str) -> Result<String> {
     let filter = filter.to_lowercase();
     let hit = |id: &str| filter.is_empty() || id.to_lowercase().contains(&filter);
     let mut out = String::new();
+    let several = m.repos.len() > 1;
+    // A name alone is not enough: two repositories can both have a `fix`.
+    let is_active = |repo: &str, name: &str| {
+        c.branches.iter().any(|x| x.repo == repo && x.name == name && x.state == "active")
+    };
     let active: Vec<_> = m
         .repos
         .iter()
-        .flat_map(|r| r.branches.iter())
-        .filter(|b| c.branches.iter().any(|x| x.name == b.name && x.state == "active"))
+        .flat_map(|r| r.branches.iter().map(move |b| (&r.repo.name, b)))
+        .filter(|(repo, b)| is_active(repo, &b.name))
         .collect();
-    for b in active.iter().take(30) {
+    for (repo, b) in active.iter().take(30) {
         let mut touched: Vec<String> =
             b.work.touched.keys().map(|n| m.graph.node(*n).id()).filter(|id| hit(id)).collect();
         if touched.is_empty() {
@@ -452,7 +457,7 @@ fn in_flight(m: &Model, filter: &str) -> Result<String> {
         writeln!(
             out,
             "{} ({} commits ahead):\n  {}",
-            quote(&b.name),
+            quote(&if several { format!("{repo}:{}", b.name) } else { b.name.clone() }),
             b.ahead,
             touched.join("\n  ")
         )?;

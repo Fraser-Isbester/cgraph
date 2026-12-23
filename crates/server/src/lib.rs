@@ -17,8 +17,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use cgraph_engine::index::{self, Options};
 use cgraph_engine::model::Model;
-use cgraph_store::Store;
-use std::collections::HashSet;
+use cgraph_store::{Repo, Store};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -46,28 +46,29 @@ pub struct Tick {
 }
 
 pub struct App {
-    model: RwLock<Arc<Model>>,
+    /// With the generation it was loaded at.
+    model: RwLock<(i64, Arc<Model>)>,
     tick: watch::Sender<Tick>,
     allowed_hosts: Vec<String>,
 }
 
 impl App {
-    pub fn new(model: Model, allowed_hosts: Vec<String>) -> Arc<App> {
+    pub fn new(generation: i64, model: Model, allowed_hosts: Vec<String>) -> Arc<App> {
         Arc::new(App {
-            model: RwLock::new(Arc::new(model)),
-            tick: watch::Sender::new(Tick::default()),
+            model: RwLock::new((generation, Arc::new(model))),
+            tick: watch::Sender::new(Tick { generation, pulse: vec![] }),
             allowed_hosts,
         })
     }
 
-    fn model(&self) -> Arc<Model> {
+    fn model(&self) -> (i64, Arc<Model>) {
         self.model.read().expect("no panics while held").clone()
     }
 
     /// Swap in a newer model and tell every open page.
     pub fn publish(&self, generation: i64, model: Model) {
-        let pulse = pulse(&self.model(), &model);
-        *self.model.write().expect("no panics while held") = Arc::new(model);
+        let pulse = pulse(&self.model().1, &model);
+        *self.model.write().expect("no panics while held") = (generation, Arc::new(model));
         self.tick.send_replace(Tick { generation, pulse });
     }
 }
@@ -93,8 +94,7 @@ fn pulse(old: &Model, new: &Model) -> Vec<String> {
 pub fn serve(config: Config, ready: impl FnOnce(SocketAddr)) -> Result<()> {
     let mut store = cgraph_store::open_read_only(&config.store)?;
     let generation = store.generation()?;
-    let app = App::new(Model::load(store.as_mut())?, config.allowed_hosts.clone());
-    app.tick.send_replace(Tick { generation, pulse: vec![] });
+    let app = App::new(generation, Model::load(store.as_mut())?, config.allowed_hosts.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
@@ -120,10 +120,11 @@ pub fn serve(config: Config, ready: impl FnOnce(SocketAddr)) -> Result<()> {
 
 /// Reload whenever the store's generation moves, whoever moved it.
 fn follow(app: &App, config: &Config, mut store: Box<dyn Store>, mut seen: i64) {
+    let mut troubles = HashMap::new();
     loop {
         std::thread::sleep(config.poll);
         if config.watch
-            && let Err(e) = reindex(config, store.as_mut())
+            && let Err(e) = reindex(config, store.as_mut(), &mut troubles)
         {
             eprintln!("watch: {e:#}");
         }
@@ -141,13 +142,28 @@ fn follow(app: &App, config: &Config, mut store: Box<dyn Store>, mut seen: i64) 
     }
 }
 
-fn reindex(config: &Config, reader: &mut dyn Store) -> Result<()> {
+/// Bring every repository up to date. One that is in trouble does not hold up the others,
+/// and is mentioned when its trouble changes rather than on every pass.
+fn reindex(
+    config: &Config,
+    reader: &mut dyn Store,
+    troubles: &mut HashMap<String, String>,
+) -> Result<()> {
     for repo in reader.repos()? {
-        if index::is_stale(&repo)? {
-            let options = Options { name: Some(repo.name.clone()), ..Options::default() };
-            let mut writer = cgraph_store::open(&config.store)?;
-            index::index(writer.as_mut(), Path::new(&repo.location), &options, &|_, _| {})?;
+        let trouble = catch_up(config, &repo).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        let before = troubles.insert(repo.name.clone(), trouble.clone());
+        if !trouble.is_empty() && before.as_ref() != Some(&trouble) {
+            eprintln!("watch: {}: {trouble}", repo.name);
         }
+    }
+    Ok(())
+}
+
+fn catch_up(config: &Config, repo: &Repo) -> Result<()> {
+    if index::is_stale(repo)? {
+        let options = Options { name: Some(repo.name.clone()), ..Options::default() };
+        let mut writer = cgraph_store::open(&config.store)?;
+        index::index(writer.as_mut(), Path::new(&repo.location), &options, &|_, _| {})?;
     }
     Ok(())
 }

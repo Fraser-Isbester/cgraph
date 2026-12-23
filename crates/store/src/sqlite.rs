@@ -106,6 +106,46 @@ fn symbol_id(tx: &Transaction, repo: i64, path: &str, qual: &str) -> Result<i64>
     Ok(tx.last_insert_rowid())
 }
 
+fn insert_commits(tx: &Transaction, repo: i64, commits: &[Commit], staged: bool) -> Result<()> {
+    for c in commits {
+        tx.prepare_cached("DELETE FROM commits WHERE repo = ?1 AND oid = ?2")?
+            .execute(params![repo, c.oid.0])?;
+        tx.prepare_cached(
+            "INSERT INTO commits (repo, oid, parents, author, email, author_time, commit_time, \
+             subject, patch, boundary, staged) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?
+        .execute(params![
+            repo,
+            c.oid.0,
+            pack(&c.parents),
+            c.author,
+            c.email,
+            c.author_time,
+            c.commit_time,
+            c.subject,
+            c.patch.map(digest_bytes),
+            c.boundary,
+            staged
+        ])?;
+        let commit = tx.last_insert_rowid();
+        for ch in &c.changes {
+            let symbol = symbol_id(tx, repo, &ch.path, &ch.qual)?;
+            let from = ch.from.as_ref().map(|(p, q)| symbol_id(tx, repo, p, q)).transpose()?;
+            tx.prepare_cached("INSERT INTO change VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.execute(
+                params![
+                    commit,
+                    symbol,
+                    ch.kind.name(),
+                    from,
+                    ch.old.map(digest_bytes),
+                    ch.new.map(digest_bytes)
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn oid(bytes: Vec<u8>) -> Result<Oid> {
     Oid::from_slice(&bytes)
 }
@@ -156,58 +196,30 @@ impl Store for Sqlite {
     fn append(&mut self, repo: &str, commits: &[Commit]) -> Result<()> {
         let tx = self.conn.transaction()?;
         let id = ensure_repo(&tx, repo)?;
-        for c in commits {
-            tx.prepare_cached("DELETE FROM commits WHERE repo = ?1 AND oid = ?2")?
-                .execute(params![id, c.oid.0])?;
-            tx.prepare_cached(
-                "INSERT INTO commits (repo, oid, parents, author, email, author_time, commit_time, \
-                 subject, patch, boundary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?
-            .execute(params![
-                id,
-                c.oid.0,
-                pack(&c.parents),
-                c.author,
-                c.email,
-                c.author_time,
-                c.commit_time,
-                c.subject,
-                c.patch.map(digest_bytes),
-                c.boundary
-            ])?;
-            let commit = tx.last_insert_rowid();
-            for ch in &c.changes {
-                let symbol = symbol_id(&tx, id, &ch.path, &ch.qual)?;
-                let from = ch.from.as_ref().map(|(p, q)| symbol_id(&tx, id, p, q)).transpose()?;
-                tx.prepare_cached("INSERT INTO change VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.execute(
-                    params![
-                        commit,
-                        symbol,
-                        ch.kind.name(),
-                        from,
-                        ch.old.map(digest_bytes),
-                        ch.new.map(digest_bytes)
-                    ],
-                )?;
-            }
-        }
+        insert_commits(&tx, id, commits, true)?;
         tx.commit()?;
         Ok(())
     }
 
     fn publish(&mut self, p: &Publication) -> Result<()> {
         let tx = self.conn.transaction()?;
+        if let Some(staged_as) = &p.staged_as {
+            ensure_repo(&tx, staged_as)?;
+            tx.execute("DELETE FROM repo WHERE name = ?1", [&p.repo.name])?;
+            tx.execute("UPDATE repo SET name = ?2 WHERE name = ?1", [staged_as, &p.repo.name])?;
+        }
         let id = ensure_repo(&tx, &p.repo.name)?;
         tx.execute(
             "UPDATE repo SET location = ?2, extractor = ?3, trunk_name = ?4, trunk = ?5, \
-             trunk_pinned = ?6, published = TRUE WHERE id = ?1",
+             trunk_pinned = ?6, boundary = ?7, published = TRUE WHERE id = ?1",
             params![
                 id,
                 p.repo.location,
                 p.repo.extractor,
                 p.repo.trunk_name,
                 p.repo.trunk.map(|o| o.0),
-                p.repo.trunk_pinned
+                p.repo.trunk_pinned,
+                pack(&p.repo.boundary)
             ],
         )?;
         tx.execute("DELETE FROM head WHERE repo = ?1", [id])?;
@@ -233,6 +245,8 @@ impl Store for Sqlite {
             tx.prepare_cached("DELETE FROM commits WHERE repo = ?1 AND oid = ?2")?
                 .execute(params![id, o.0])?;
         }
+        insert_commits(&tx, id, &p.replaced, false)?;
+        tx.execute("UPDATE commits SET staged = FALSE WHERE repo = ?1 AND staged", [id])?;
         tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'", [])?;
         tx.commit()?;
         Ok(())
@@ -254,7 +268,7 @@ impl Store for Sqlite {
         {
             let mut q = tx.prepare(
                 "SELECT id, oid, parents, author, email, author_time, commit_time, subject, \
-                 patch, boundary FROM commits WHERE repo = ?1 ORDER BY oid",
+                 patch, boundary FROM commits WHERE repo = ?1 AND NOT staged ORDER BY oid",
             )?;
             let mut rows = q.query([id])?;
             while let Some(r) = rows.next()? {
@@ -284,7 +298,7 @@ impl Store for Sqlite {
         {
             let mut q = tx.prepare(
                 "SELECT ch.commit_id, ch.symbol, ch.kind, ch.from_symbol, ch.old, ch.new \
-                 FROM commits c JOIN change ch ON ch.commit_id = c.id WHERE c.repo = ?1",
+                 FROM commits c JOIN change ch ON ch.commit_id = c.id WHERE c.repo = ?1 AND NOT c.staged",
             )?;
             let mut rows = q.query([id])?;
             while let Some(r) = rows.next()? {
@@ -325,8 +339,9 @@ impl Store for Sqlite {
 
     fn remove(&mut self, repo: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM repo WHERE name = ?1", [repo])?;
-        tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'", [])?;
+        if tx.execute("DELETE FROM repo WHERE name = ?1", [repo])? > 0 {
+            tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'generation'", [])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -351,19 +366,19 @@ fn read_repo(conn: &Connection, id: i64) -> Result<Repo> {
         });
     }
     heads.sort();
-    let sql =
-        "SELECT name, location, extractor, trunk_name, trunk, trunk_pinned FROM repo WHERE id = ?1";
-    let (name, location, extractor, trunk_name, trunk, trunk_pinned) =
-        conn.query_row(sql, [id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get::<_, Option<Vec<u8>>>(4)?,
-                r.get(5)?,
-            ))
-        })?;
-    let trunk = trunk.map(oid).transpose()?;
-    Ok(Repo { name, location, extractor, trunk_name, trunk_pinned, trunk, heads })
+    let sql = "SELECT name, location, extractor, trunk_name, trunk, trunk_pinned, boundary \
+               FROM repo WHERE id = ?1";
+    let mut q = conn.prepare(sql)?;
+    let mut rows = q.query([id])?;
+    let r = rows.next()?.context("the repository is gone")?;
+    Ok(Repo {
+        name: r.get(0)?,
+        location: r.get(1)?,
+        extractor: r.get(2)?,
+        trunk_name: r.get(3)?,
+        trunk: r.get::<_, Option<Vec<u8>>>(4)?.map(oid).transpose()?,
+        trunk_pinned: r.get(5)?,
+        boundary: unpack(&r.get::<_, Vec<u8>>(6)?)?,
+        heads,
+    })
 }

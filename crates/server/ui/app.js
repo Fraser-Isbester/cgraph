@@ -11,6 +11,7 @@ const LENSES = [
 ];
 const HALF_LIVES = [[2, "2 days"], [7, "1 week"], [14, "2 weeks"], [30, "1 month"], [90, "3 months"], [365, "1 year"]];
 
+let detailSeq = 0;
 const state = { lens: "dev", halfLife: 14, map: null, timeline: null, overview: null, view: null, playing: false, seq: 0 };
 
 const names = (id) => {
@@ -92,6 +93,7 @@ async function refresh(tick) {
 // ---- routing ----
 
 function route() {
+  detailSeq++; // An answer still on its way belongs to the page being left.
   const [, name = "map", ...rest] = location.hash.split("/");
   const id = rest.length ? decodeURIComponent(rest.join("/")) : null;
   document.querySelectorAll("nav a").forEach((a) => {
@@ -123,7 +125,8 @@ function controls() {
       HALF_LIVES.map(([days, text]) => h("option", { value: days, selected: days === state.halfLife }, text))));
   const toggle = (key, text) => h("label", {},
     h("input", { type: "checkbox", checked: state.view.show[key], onchange: (e) => state.view.setShow(key, e.target.checked) }), text);
-  $("controls").replaceChildren(lens, life, toggle("external", "Packages"), toggle("other", "Other files"),
+  // An export holds answers for one half-life only.
+  $("controls").replaceChildren(lens, api.isStatic ? "" : life, toggle("external", "Packages"), toggle("other", "Other files"),
     h("button", { type: "button", class: "plain", onclick: () => state.view.fit() }, "Fit"));
 
   const swatches = [0, 0.2, 0.4, 0.6, 0.8, 0.95].map((v) => h("i", { style: { background: ramp(v) } }));
@@ -236,7 +239,6 @@ async function recount() {
 
 const selectedId = () => { const at = location.hash.split("/").slice(2).join("/"); return at ? decodeURIComponent(at) : null; };
 
-let detailSeq = 0;
 async function detailPanel(id) {
   const seq = ++detailSeq, panel = $("panel");
   let d;
@@ -257,7 +259,7 @@ async function detailPanel(id) {
     h("p", { class: "dim crumbs" }, `${d.kind} in `, crumbs, d.line && symbol ? `:${d.line}` : ""),
     h("dl", { class: "facts" },
       fact("Trunk heat", d.ci.toFixed(2)), fact("Unlanded", d.delta.toFixed(2)),
-      fact("Commits", count(d.commits)), fact("Authors", count(d.authors_count ?? d.authors.length)),
+      fact("Commits", count(d.commits)), fact("Authors", count(d.authors)),
       fact("Last change", d.last_touched ? day(d.last_touched) : "never"), fact("Trend", trend(d.momentum))),
     d.versions.length ? h("p", {}, `Locked at ${d.versions.join(", ")}`) : null,
     d.in_flight_on.length ? h("p", { class: "note" }, `Being changed on ${d.in_flight_on.join(", ")}`) : null,
@@ -266,7 +268,7 @@ async function detailPanel(id) {
       h("li", {}, h("i", { class: "dot", style: { background: heatColor(c.dev) } }), node(c.id, c.name), h("span", { class: "dim" }, ` ${c.dev > 0.005 ? c.dev.toFixed(2) : "cold"}`))))) : null,
     d.calls_may_be_missing ? h("p", { class: "dim" }, "Other methods share this name, so calls to it through a value are not linked.") : null,
     links("Used by", d.used_by), links("Uses", d.uses),
-    d.authors.length ? section("People", h("ul", { class: "links" }, more(d.authors, 5, (a) => h("li", {}, a.name, h("span", { class: "dim" }, ` ${count(a.commits)} ${a.commits === 1 ? "commit" : "commits"}`))))) : null,
+    d.people.length ? section("People", h("ul", { class: "links" }, more(d.people, 5, (a) => h("li", {}, a.name, h("span", { class: "dim" }, ` ${count(a.commits)} ${a.commits === 1 ? "commit" : "commits"}`))))) : null,
     d.history.length ? section("History", h("ul", { class: "history" }, more(d.history, 12, (c) =>
       h("li", { class: c.dev ? "dev" : "" }, h("span", { class: "subject" }, c.subject || "(no message)"), h("span", { class: "dim" }, `${day(c.time)} · ${c.author} · ${c.oid.slice(0, 8)}${c.dev ? " · unlanded" : ""}`))))) : null,
     !api.isStatic && d.language ? sourceSection(d) : null,

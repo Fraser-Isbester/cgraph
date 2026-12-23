@@ -90,6 +90,16 @@ fn items(repo: &Repository, language: Option<Language>, blob: Oid) -> Result<Vec
     })
 }
 
+/// Identity of everything between two versions, as if it were one commit.
+pub fn squashed(
+    repo: &Repository,
+    cache: &OutlineCache,
+    before: &Tree,
+    after: &Tree,
+) -> Result<Option<u128>> {
+    patch_identity(repo, Some(before), after, &changes(repo, cache, Some(before), after)?)
+}
+
 /// Read one commit. Merges get no changes: what they combine is already attributed to the
 /// commits they combine.
 pub fn commit(
@@ -123,8 +133,8 @@ pub fn commit(
         None => None,
     };
     let after = c.tree()?;
-    out.patch = patch_identity(repo, before.as_ref(), &after)?;
     out.changes = changes(repo, cache, before.as_ref(), &after)?;
+    out.patch = patch_identity(repo, before.as_ref(), &after, &out.changes)?;
     Ok(out)
 }
 
@@ -154,21 +164,26 @@ fn deltas(diff: &git2::Diff) -> Vec<(Option<Side>, Option<Side>)> {
 
 fn diff_options() -> DiffOptions {
     let mut options = DiffOptions::new();
-    options.context_lines(3).ignore_submodules(false).include_typechange(true);
+    options.ignore_submodules(false).include_typechange(true);
     options
 }
 
 /// Identity of a textual change, independent of where in the file it applies. Equal for a
 /// commit and its rebase, or a branch and its squash. `None` for no change at all.
 ///
-/// Like `git patch-id`, except that whitespace counts (it means something in Python) and
-/// binary files are told apart by content.
+/// Like `git patch-id`, with three differences. Whitespace counts, because it means something
+/// in Python. Binary files are told apart by content. And where git compares the lines around
+/// a change, this compares the symbols it is in: an unrelated edit next door does not make a
+/// rebased commit a different one, and the same line added to two functions is two changes.
 pub fn patch_identity(
     repo: &Repository,
     before: Option<&Tree>,
     after: &Tree,
+    changes: &[Change],
 ) -> Result<Option<u128>> {
-    let diff = repo.diff_tree_to_tree(before, Some(after), Some(&mut diff_options()))?;
+    let mut options = diff_options();
+    options.context_lines(0);
+    let diff = repo.diff_tree_to_tree(before, Some(after), Some(&mut options))?;
     let count = diff.deltas().len();
     if count == 0 {
         return Ok(None);
@@ -209,6 +224,11 @@ pub fn patch_identity(
                 true
             }),
         )?;
+    }
+    // Sorted by path and name already.
+    for part in changes.iter().flat_map(|c| [&c.path, &c.qual]) {
+        let mut h = hasher.borrow_mut();
+        h.update(b"S").update(&(part.len() as u32).to_le_bytes()).update(part.as_bytes());
     }
     let mut out = [0; 16];
     hasher.borrow().finalize_xof().fill(&mut out);

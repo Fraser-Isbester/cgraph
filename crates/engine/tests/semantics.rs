@@ -3,10 +3,10 @@
 mod common;
 
 use cgraph_core::partition::Class;
-use cgraph_engine::index::{Options, index};
+use cgraph_engine::index::{Options, index, is_stale};
 use cgraph_engine::model::Model;
 use cgraph_engine::views::{HotQuery, HotRow, Lens, Level};
-use cgraph_store::Sqlite;
+use cgraph_store::{Sqlite, Store};
 use common::{Files, HOUR, START, Scratch, files, with};
 
 fn hot(m: &Model, lens: Lens) -> Vec<HotRow> {
@@ -265,4 +265,196 @@ fn a_shared_method_name_admits_that_calls_are_missing() {
     s.branch("trunk", two);
     let shared = detail(&s.model());
     assert_eq!((shared.used_by.len(), shared.calls_may_be_missing), (0, true));
+}
+
+#[test]
+fn two_repositories_cannot_share_a_name_by_accident() {
+    let (a, b) = (Scratch::new(), Scratch::new());
+    a.branch("trunk", a.commit(&[], &base(), "a"));
+    b.branch("trunk", b.commit(&[], &files(&[("z.py", &body("zeta", 1))]), "b"));
+    let mut store = a.fresh();
+    let run = |store: &mut Sqlite, name: Option<&str>, rebuild| {
+        let options = Options { name: name.map(Into::into), rebuild, ..Default::default() };
+        index(store, b.path(), &options, &|_, _| {})
+    };
+    let error = run(&mut store, None, false).unwrap_err().to_string();
+    assert!(error.contains("--name"), "{error}");
+    assert!(Model::load(&mut store).unwrap().find("app.py").is_ok(), "the first is untouched");
+    run(&mut store, Some("other"), false).unwrap();
+    assert_eq!(store.repos().unwrap().len(), 2);
+    run(&mut store, None, true).unwrap();
+    assert!(Model::load(&mut store).unwrap().find("app.py").is_err(), "asked for, so replaced");
+    assert!(run(&mut store, Some("a:b"), false).is_err());
+
+    // The same repository in a new place is not a stranger.
+    let mut store = a.fresh();
+    let moved = a.dir.path().join("elsewhere/repo");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(a.path(), &moved).unwrap();
+    assert!(index(&mut store, &moved, &Options::default(), &|_, _| {}).unwrap().new_commits == 0);
+}
+
+#[test]
+fn history_can_be_cut_short_and_deepened_again() {
+    let s = Scratch::new();
+    let a = s.commit(&[], &base(), "a");
+    let b = s.commit(&[a], &with(&base(), "other.py", &body("gamma", 2)), "b");
+    let c = s.commit(&[b], &with(&base(), "other.py", &body("gamma", 3)), "c");
+    s.branch("trunk", c);
+    let mut store = s.fresh();
+    let same = |store: &mut Sqlite, commits: usize| {
+        let ours = store.load("repo").unwrap().unwrap();
+        assert_eq!(ours.violations(), Vec::<String>::new());
+        assert_eq!(ours.commits.len(), commits);
+        assert_eq!(ours.digest(), s.fresh().load("repo").unwrap().unwrap().digest());
+    };
+    let shallow = s.repo.path().join("shallow");
+    for (at, commits) in [(Some(b), 2), (Some(c), 1), (None, 3)] {
+        match at {
+            Some(at) => std::fs::write(&shallow, format!("{at}\n")).unwrap(),
+            None => std::fs::remove_file(&shallow).unwrap(),
+        }
+        assert!(is_stale(&store.repos().unwrap()[0]).unwrap(), "no ref moved, but history did");
+        s.index(&mut store);
+        same(&mut store, commits);
+        assert!(!is_stale(&store.repos().unwrap()[0]).unwrap());
+    }
+}
+
+#[test]
+fn work_started_before_a_rename_follows_it() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let renamed = with(&base(), "app.py", &(body("omega", 1) + &body("beta", 1)));
+    let t = s.commit(&[root], &renamed, "rename alpha");
+    // Later by the clock, but written by someone who had not seen the rename.
+    let edited = with(&base(), "app.py", &(body("alpha", 7) + &body("beta", 1)));
+    let side = s.commit(&[root], &edited, "edit alpha");
+    let both = with(&base(), "app.py", &(body("omega", 7) + &body("beta", 1)));
+    s.branch("trunk", t);
+    s.branch("side", side);
+    let delta = hot(&s.model(), Lens::Delta);
+    assert_eq!(delta.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["repo:app.py::omega"]);
+    s.branch("trunk", s.commit(&[t, side], &both, "merge"));
+    assert_eq!(row(&hot(&s.model(), Lens::Ci), "repo:app.py::omega").commits, 2);
+}
+
+#[test]
+fn a_rename_on_a_branch_keeps_the_history_from_that_branch() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let one = with(&base(), "new.py", &body("draft", 1));
+    let a = s.commit(&[root], &one, "add");
+    let b = s.commit(&[a], &with(&base(), "new.py", &body("draft", 2)), "edit");
+    let c = s.commit(&[b], &with(&base(), "new.py", &body("final", 2)), "rename");
+    s.branch("trunk", root);
+    s.branch("feature", c);
+    let m = s.model();
+    assert_eq!(row(&hot(&m, Lens::Delta), "repo:new.py::final").commits, 2);
+    assert!(m.find("repo:new.py::draft").is_err(), "the branch does not have it any more");
+}
+
+#[test]
+fn a_symbol_lives_while_any_branch_has_it() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let added = s.commit(&[root], &with(&base(), "new.py", &body("kept", 1)), "add");
+    let dropped = s.commit(&[added], &base(), "drop it again");
+    s.branch("trunk", root);
+    s.branch("keeps", added);
+    s.branch("drops", dropped);
+    let m = s.model();
+    assert!(m.pending.contains(&m.find("repo:new.py::kept").unwrap()));
+}
+
+#[test]
+fn deleted_code_still_happened() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let a =
+        s.commit(&[root], &with(&base(), "app.py", &(body("alpha", 5) + &body("beta", 1))), "a");
+    let b = s.commit(&[a], &with(&base(), "app.py", &body("beta", 1)), "drop alpha");
+    let mut rest = with(&base(), "app.py", &body("beta", 1));
+    rest.remove("other.py");
+    s.branch("trunk", s.commit(&[b], &rest, "drop other"));
+    let m = s.model();
+    let level = |level| m.hot(&HotQuery { level, limit: 50, ..Default::default() });
+    assert_eq!(row(&level(Level::File), "repo:app.py").commits, 3);
+    assert_eq!(row(&level(Level::Directory), "repo:").commits, 4);
+    let symbols = level(Level::Symbol);
+    let top = row(&symbols, "repo:app.py");
+    assert_eq!(top.commits, 1, "a file's own code is not charged for functions it lost");
+    assert!(symbols.iter().all(|r| !r.id.contains("alpha")));
+    let history = m.detail(m.find("repo:app.py").unwrap(), 86_400, 10).history;
+    let got: Vec<_> = history.iter().map(|h| (h.commit.subject.as_str(), h.verb)).collect();
+    assert_eq!(got[..2], [("drop alpha", "modified"), ("a", "modified")]);
+}
+
+#[test]
+fn a_cherry_pick_between_branches_is_in_flight_on_both() {
+    let s = Scratch::new();
+    let root = s.commit(&[], &base(), "init");
+    let change = |f: &Files| with(f, "app.py", &(body("alpha", 9) + &body("beta", 1)));
+    let a = s.commit(&[root], &change(&base()), "fix");
+    let own = with(&base(), "other.py", &body("gamma", 4));
+    let b1 = s.commit(&[root], &own, "other work");
+    let b2 = s.commit(&[b1], &change(&own), "fix, picked");
+    let c = s.commit(&[root], &change(&base()), "fix, picked, alone");
+    for (n, o) in [("trunk", root), ("a", a), ("b", b2), ("c", c)] {
+        s.branch(n, o);
+    }
+    let m = s.model();
+    let got = m.contention();
+    let mut ahead: Vec<_> =
+        got.branches.iter().map(|b| (b.name.as_str(), b.state, b.ahead, b.symbols)).collect();
+    ahead.sort_unstable();
+    assert_eq!(ahead, [("a", "active", 1, 1), ("b", "active", 2, 2), ("c", "active", 1, 1)]);
+    assert!(got.overlaps.is_empty(), "they agree: {:?}", got.overlaps);
+    assert_eq!(row(&hot(&m, Lens::Delta), "repo:app.py::alpha").commits, 2, "init and one fix");
+}
+
+#[test]
+fn crossings_reach_over_repositories() {
+    let (lib, app) = (Scratch::new(), Scratch::new());
+    let start = files(&[("shared.py", &body("alpha", 1))]);
+    let l = lib.commit(&[], &start, "lib");
+    lib.branch("trunk", l);
+    lib.branch("rework", lib.commit(&[l], &with(&start, "shared.py", &body("alpha", 2)), "rework"));
+    let caller = "from shared import alpha\n\ndef uses(x):\n    return alpha(x)\n";
+    let start = files(&[("caller.py", caller)]);
+    let a = app.commit(&[], &start, "app");
+    app.branch("trunk", a);
+    let changed = with(&start, "caller.py", &caller.replace("alpha(x)", "alpha(x) + 1"));
+    app.branch("feature", app.commit(&[a], &changed, "feature"));
+    let mut store = Sqlite::in_memory().unwrap();
+    for (s, name) in [(&lib, "lib"), (&app, "app")] {
+        let options = Options { name: Some(name.into()), ..Default::default() };
+        index(&mut store, s.path(), &options, &|_, _| {}).unwrap();
+    }
+    let crossings = Model::load(&mut store).unwrap().contention().crossings;
+    assert_eq!(crossings.len(), 1);
+    let x = &crossings[0];
+    assert_eq!((x.callee.as_str(), x.changed_on.as_str()), ("lib:shared.py::alpha", "lib:rework"));
+    assert_eq!((x.caller.as_str(), x.used_on.as_str()), ("app:caller.py::uses", "app:feature"));
+}
+
+#[test]
+fn a_neighbouring_edit_does_not_hide_that_a_branch_landed() {
+    let s = Scratch::new();
+    let text = |alpha: &str, beta: &str| {
+        format!("def alpha():\n    return {alpha}\n\ndef beta():\n    return {beta}\n")
+    };
+    let root = s.commit(&[], &files(&[("a.py", &text("1", "1"))]), "init");
+    let b = s.commit(&[root], &files(&[("a.py", &text("1", "2"))]), "beta");
+    // Two lines above, inside what git would hash as context.
+    let t = s.commit(&[root], &files(&[("a.py", &text("9", "1"))]), "alpha");
+    let landed = s.commit(&[t], &files(&[("a.py", &text("9", "2"))]), "beta, rebased");
+    s.branch("feature", b);
+    s.branch("trunk", landed);
+    assert_eq!(s.model().overview(86_400).branches.landed, 1);
+    // The very same line, but in the other function: not the same work.
+    let x = s.commit(&[root], &files(&[("a.py", &text("2", "1"))]), "alpha");
+    s.branch("trunk", x);
+    let branches = s.model().overview(86_400).branches;
+    assert_eq!((branches.active, branches.landed), (1, 0));
 }

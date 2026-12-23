@@ -38,6 +38,7 @@ fn publication(name: &str, tip: u8, files: Vec<File>, pruned: Vec<Oid>) -> Publi
             trunk_name: "t".into(),
             trunk_pinned: true,
             trunk: Some(oid(tip)),
+            boundary: vec![oid(1)],
             heads: vec![
                 Head { name: "B".into(), oid: oid(2), squash_patch: Some(1) },
                 Head { name: "a".into(), oid: oid(tip), squash_patch: None },
@@ -46,6 +47,8 @@ fn publication(name: &str, tip: u8, files: Vec<File>, pruned: Vec<Oid>) -> Publi
         changed_files: files,
         removed_files: vec![],
         pruned,
+        replaced: vec![],
+        staged_as: None,
     }
 }
 
@@ -94,9 +97,20 @@ fn contract(store: &mut dyn Store) {
     assert_eq!(s.files, files);
     let digest = s.digest();
 
-    // Appending the same commits again changes nothing.
-    store.append("r", &history[1..]).unwrap();
+    assert_eq!(s.repo.boundary, [oid(1)]);
+
+    // Staged commits stay out of sight, but the next run can see that it has them.
+    store.append("r", &[commit(4, &[3], vec![change("a.py", "h", None, Some(9))])]).unwrap();
     assert_eq!(store.load("r").unwrap().unwrap().digest(), digest);
+    assert_eq!(store.commit_ids("r").unwrap().len(), 4);
+
+    // Facts that readers already see change only when published.
+    let mut p = publication("r", 3, vec![], vec![oid(4)]);
+    p.replaced.push(commit(2, &[], vec![]));
+    store.publish(&p).unwrap();
+    let s = store.load("r").unwrap().unwrap();
+    assert_eq!(s.commits.len(), 3);
+    assert!(s.commits[1].parents.is_empty() && s.commits[1].changes.is_empty());
 
     // Replace a file, drop another, prune a commit.
     let mut p = publication("r", 2, vec![file("Z.py", "x = 1\n")], vec![oid(3)]);
@@ -107,6 +121,16 @@ fn contract(store: &mut dyn Store) {
     assert_eq!(s.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["Z.py", "go.mod"]);
     assert_eq!(store.file_ids("r").unwrap()["Z.py"], oid(6));
     assert_ne!(s.digest(), digest);
+
+    // A rebuild replaces the whole repository in one step.
+    let before = store.load("r").unwrap().unwrap().digest();
+    store.append("r:rebuild", &history).unwrap();
+    assert_eq!(store.load("r").unwrap().unwrap().digest(), before);
+    let mut p = publication("r", 3, files.clone(), vec![]);
+    p.staged_as = Some("r:rebuild".into());
+    store.publish(&p).unwrap();
+    assert_eq!(store.load("r").unwrap().unwrap().digest(), digest);
+    assert_eq!(store.repos().unwrap().len(), 1);
 
     store.append("other", &history).unwrap();
     store.publish(&publication("other", 3, vec![], vec![])).unwrap();
@@ -152,11 +176,11 @@ fn a_reader_sees_whole_publications_only() {
     writer.publish(&publication("r", 2, vec![], vec![])).unwrap();
     let mut reader = Sqlite::open_read_only(&path).unwrap();
     let before = reader.load("r").unwrap().unwrap().digest();
-    // A crash here would leave exactly this: extra commits that nothing points at.
+    // A crash here would leave exactly this.
     writer.append("r", &[commit(4, &[2], vec![])]).unwrap();
     let mid = reader.load("r").unwrap().unwrap();
-    assert_ne!(mid.digest(), before);
-    assert!(mid.violations().iter().all(|v| v.contains("no branch reaches")));
+    assert_eq!(mid.digest(), before);
+    assert_eq!(mid.violations(), Vec::<String>::new());
 }
 
 #[cfg(feature = "postgres")]

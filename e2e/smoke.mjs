@@ -71,6 +71,7 @@ async function tour(base, name) {
   });
   assert.ok(lit > 500, `the map drew only ${lit} bright pixels`);
   await shot(page, `${name}-map`);
+  assert.equal(await page.getByLabel("Half-life").count(), name === "static" ? 0 : 1);
 
   await page.locator("#search").fill("tax");
   await page.locator("#found li").first().waitFor();
@@ -113,6 +114,18 @@ try {
   await page.waitForFunction(() => [...window.cgraph.pulses.keys()].some((i) => window.cgraph.map.nodes[i].name === "checkout"), null, { polling: 50 });
   assert.deepEqual(page.problems, []);
   await page.close();
+
+  // A commit that lands after the page has its data but before it hears any news.
+  const late = await browser.newPage();
+  await late.route("**/api/events", async (route) => {
+    const before = (await (await fetch(`${base}/api/overview`)).json()).generated_from[0].commits;
+    commit({ "late.py": "def late():\n    return 1\n" }, "Slip in");
+    while ((await (await fetch(`${base}/api/overview`)).json()).generated_from[0].commits === before) await new Promise((r) => setTimeout(r, 100));
+    await route.continue();
+  });
+  await late.goto(base);
+  await late.waitForFunction(() => window.cgraph?.map.nodes.some((n) => n.name === "late"));
+  await late.close();
 
   const small = await open(base, { width: 390, height: 780 });
   await small.locator(".rank li").first().waitFor();

@@ -1,8 +1,9 @@
 //! The commit DAG: deterministic ordering and reachability.
 
 use crate::CommitIx;
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// A set of commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,5 +160,73 @@ impl Dag {
         }
         chain.reverse();
         chain
+    }
+}
+
+/// Answers "had this commit seen that one?" for many pairs.
+///
+/// Nearly every question is settled by two numbers per commit, measured against one
+/// first-parent chain. The rest are about commits that share a side branch, and those get a
+/// descendant set each, kept for the next question.
+pub struct Ancestry<'a> {
+    dag: &'a Dag,
+    /// Position on the chain, or `NEVER`.
+    position: Vec<u32>,
+    /// First position from which the commit can be reached, or `NEVER`.
+    landed: Vec<u32>,
+    /// How many commits of the chain the commit can reach, itself included.
+    seen: Vec<u32>,
+    descendants: RefCell<HashMap<CommitIx, CommitSet>>,
+}
+
+const NEVER: u32 = u32::MAX;
+
+impl<'a> Ancestry<'a> {
+    /// `main` is the tip of the chain to measure against, usually trunk. It affects speed
+    /// only, never an answer.
+    pub fn new(dag: &'a Dag, main: Option<CommitIx>) -> Self {
+        let mut position = vec![NEVER; dag.len()];
+        let mut landed = vec![NEVER; dag.len()];
+        let mut reached = CommitSet::new(dag.len());
+        for (i, c) in main.map(|m| dag.first_parents(m)).into_iter().flatten().enumerate() {
+            position[c as usize] = i as u32;
+            dag.absorb(&mut reached, [c], |x| landed[x as usize] = i as u32);
+        }
+        let mut seen = vec![0; dag.len()];
+        for &c in dag.order() {
+            let own = match position[c as usize] {
+                NEVER => 0,
+                p => p + 1,
+            };
+            let inherited = dag.parents(c).iter().map(|&p| seen[p as usize]).max();
+            seen[c as usize] = own.max(inherited.unwrap_or(0));
+        }
+        Ancestry { dag, position, landed, seen, descendants: RefCell::default() }
+    }
+
+    /// Whether `c` can reach `a`. Every commit reaches itself.
+    pub fn has_seen(&self, c: CommitIx, a: CommitIx) -> bool {
+        if a == c || self.landed[a as usize] < self.seen[c as usize] {
+            return true;
+        }
+        let on_chain = |x: CommitIx| self.position[x as usize] != NEVER;
+        if on_chain(a) || on_chain(c) || self.dag.rank(a) > self.dag.rank(c) {
+            return false;
+        }
+        self.descendants
+            .borrow_mut()
+            .entry(a)
+            .or_insert_with(|| {
+                let mut set = CommitSet::new(self.dag.len());
+                set.insert(a);
+                for &x in &self.dag.order()[self.dag.rank(a) as usize + 1..] {
+                    // A path over the chain was already found above.
+                    if !on_chain(x) && self.dag.parents(x).iter().any(|&p| set.contains(p)) {
+                        set.insert(x);
+                    }
+                }
+                set
+            })
+            .contains(c)
     }
 }

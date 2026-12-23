@@ -8,11 +8,11 @@ use anyhow::{Result, bail};
 use cgraph_core::contention;
 use cgraph_core::coupling;
 use cgraph_core::flow::{How, percentile};
-use cgraph_core::graph::{Direction, NodeIx, NodeKind};
+use cgraph_core::graph::{Direction, EdgeKind, Evidence, NodeIx, NodeKind};
 use cgraph_core::heat::{Heat, momentum, to_f64};
 use cgraph_core::partition::Class;
 use cgraph_core::revert::UndoKind;
-use cgraph_lang::link::{EXTERNAL, too_common};
+use cgraph_lang::link::too_common;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -169,16 +169,19 @@ impl Model {
 
     pub fn hot(&self, q: &HotQuery) -> Vec<HotRow> {
         let as_of = self.as_of(q.as_of);
-        let include =
-            |n: NodeIx| q.everything || (self.is_code(n) && self.graph.node(n).language.is_some());
+        // What is left of deleted code counts towards the file and directory it was in, but
+        // it is not a symbol to rank.
+        let include = |e: &Event| {
+            (q.level != Level::Symbol || !e.gone)
+                && (q.everything || (self.is_code(e.node) && e.parsed))
+        };
         // Exclusions apply to events, so that a directory's rank is not carried by the
         // lockfile inside it.
         let gather = |half_life: u32| {
             let mut out: HashMap<NodeIx, Heat> = HashMap::new();
-            for (n, h) in self.heat(as_of, half_life).into_iter().enumerate() {
+            for (n, h) in self.heat_from(as_of, half_life, include).into_iter().enumerate() {
                 let n = n as NodeIx;
                 if h != Heat::default()
-                    && include(n)
                     && let Some(at) = self.at_level(n, q.level)
                 {
                     let slot = out.entry(at).or_default();
@@ -220,7 +223,7 @@ impl Model {
 
         let mut activity: HashMap<NodeIx, Activity> =
             ranked.iter().map(|(_, n)| (*n, Activity::default())).collect();
-        for e in self.events.iter().take_while(|e| e.time <= as_of).filter(|e| include(e.node)) {
+        for e in self.events.iter().take_while(|e| e.time <= as_of).filter(|e| include(e)) {
             if let Some(a) = self.at_level(e.node, q.level).and_then(|n| activity.get_mut(&n)) {
                 a.commits.insert((e.repo, e.commit));
                 a.authors.insert(self.author(e));
@@ -350,7 +353,7 @@ pub struct RevertSummary {
     pub exact: usize,
     pub reapplied: usize,
     pub partial: usize,
-    /// Exact reverts as a share of trunk commits that changed code.
+    /// Exact reverts as a share of trunk commits that changed something.
     pub rate: f64,
 }
 
@@ -603,8 +606,12 @@ impl Model {
             .iter()
             .take_while(|e| e.time == time)
             .filter(|e| (e.repo, e.commit) == (repo, commit))
+            .map(|e| e.node)
+            // In order, because events are sorted by node within a commit.
+            .collect::<BTreeSet<NodeIx>>()
+            .into_iter()
             .take(20)
-            .map(|e| self.graph.node(e.node).id())
+            .map(|n| self.graph.node(n).id())
             .collect()
     }
 
@@ -684,7 +691,7 @@ pub struct OverlapRow {
     pub branches: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct CrossingRow {
     /// Being changed on `changed_on`...
     pub callee: String,
@@ -700,6 +707,8 @@ const MAX_COMPARED: usize = 200;
 impl Model {
     pub fn contention(&self) -> Contention {
         let mut out = Contention { branches: vec![], overlaps: vec![], crossings: vec![] };
+        // Per symbol, the active branches changing it. Node ids tell repositories apart.
+        let mut changing: HashMap<NodeIx, Vec<&str>> = HashMap::new();
         for r in &self.repos {
             let mut active: Vec<&crate::model::Branch> =
                 r.branches.iter().filter(|b| r.state(b, self.latest) == "active").collect();
@@ -707,6 +716,11 @@ impl Model {
                 (std::cmp::Reverse(r.commits[b.tip as usize].commit_time), b.name.clone())
             });
             active.truncate(MAX_COMPARED);
+            for b in &active {
+                for &n in b.work.touched.keys() {
+                    changing.entry(n).or_default().push(&b.name);
+                }
+            }
             let work: Vec<_> = active.iter().map(|b| b.work.clone()).collect();
             let overlaps = contention::overlaps(&r.dag, &work);
             let busy: HashSet<NodeIx> =
@@ -750,6 +764,29 @@ impl Model {
                 });
             }
         }
+        // Branches of different repositories share no commits, so every pair is independent.
+        for (caller, callee, _, _) in self.graph.edges.iter().filter(|e| e.2.is_dependency()) {
+            let (from, to) = (self.graph.node(caller), self.graph.node(callee));
+            if from.repo == to.repo {
+                continue;
+            }
+            let (Some(using), Some(changed)) = (changing.get(&caller), changing.get(&callee))
+            else {
+                continue;
+            };
+            for (changed_on, used_on) in
+                changed.iter().flat_map(|c| using.iter().map(move |u| (*c, *u)))
+            {
+                out.crossings.push(CrossingRow {
+                    callee: to.id(),
+                    changed_on: format!("{}:{changed_on}", to.repo),
+                    caller: from.id(),
+                    used_on: format!("{}:{used_on}", from.repo),
+                });
+            }
+        }
+        out.crossings.sort();
+        out.crossings.dedup();
         out.branches.sort_by_key(|b| {
             let order = ["active", "stale", "landed"].iter().position(|s| *s == b.state);
             (order, std::cmp::Reverse(b.contended), std::cmp::Reverse(b.last.time), b.name.clone())
@@ -829,7 +866,8 @@ pub struct Detail {
     pub calls_may_be_missing: bool,
     /// Everything that could be affected by a change here, by distance.
     pub blast_radius: Vec<u32>,
-    pub authors: Vec<AuthorShare>,
+    /// Everyone who changed it, most commits first. How many is `authors`.
+    pub people: Vec<AuthorShare>,
     pub history: Vec<HistoryRow>,
     /// Active branches changing this right now.
     pub in_flight_on: Vec<String>,
@@ -876,22 +914,75 @@ impl Model {
     }
 
     pub fn detail(&self, n: NodeIx, half_life: u32, history_limit: usize) -> Detail {
-        let node = self.graph.node(n);
-        let inside = self.subtree(n);
-        let direct = self.heat(self.latest, half_life);
-        let rolled = self.roll_up(direct);
-        let long = self.roll_up(self.heat(self.latest, half_life.saturating_mul(4)));
+        self.details(half_life).of(n, history_limit)
+    }
+
+    /// What every [`Detail`] needs, worked out once. For asking about many nodes.
+    pub fn details(&self, half_life: u32) -> Details<'_> {
+        let mut events: HashMap<NodeIx, Vec<u32>> = HashMap::new();
+        for (i, e) in self.events.iter().enumerate() {
+            events.entry(e.node).or_default().push(i as u32);
+        }
+        let mut in_flight: HashMap<NodeIx, Vec<&str>> = HashMap::new();
+        for r in &self.repos {
+            for b in r.branches.iter().filter(|b| r.state(b, self.latest) == "active") {
+                for &n in b.work.touched.keys() {
+                    in_flight.entry(n).or_default().push(&b.name);
+                }
+            }
+        }
+        let mut methods: HashMap<MethodKey, u32> = HashMap::new();
+        for node in self.graph.nodes.iter().filter(|n| n.kind == NodeKind::Method) {
+            *methods.entry(method_key(node)).or_default() += 1;
+        }
+        Details {
+            model: self,
+            now: self.roll_up(self.heat(self.latest, half_life)),
+            long: self.roll_up(self.heat(self.latest, half_life.saturating_mul(4))),
+            events,
+            in_flight,
+            methods,
+        }
+    }
+}
+
+type MethodKey<'a> = (&'a str, Option<cgraph_lang::outline::Language>, &'a str);
+
+/// Methods alike in this are candidates for the same call.
+fn method_key(node: &cgraph_lang::link::Node) -> MethodKey<'_> {
+    let last = node.name.rsplit('.').next().unwrap_or(&node.name);
+    (&node.repo, node.language, last)
+}
+
+pub struct Details<'a> {
+    model: &'a Model,
+    now: Vec<Heat>,
+    long: Vec<Heat>,
+    /// Indices into `Model::events`, ascending.
+    events: HashMap<NodeIx, Vec<u32>>,
+    in_flight: HashMap<NodeIx, Vec<&'a str>>,
+    methods: HashMap<MethodKey<'a>, u32>,
+}
+
+impl Details<'_> {
+    pub fn of(&self, n: NodeIx, history_limit: usize) -> Detail {
+        let m = self.model;
+        let node = m.graph.node(n);
+        let inside = m.subtree(n);
+        let mut own: Vec<u32> =
+            inside.iter().filter_map(|x| self.events.get(x)).flatten().copied().collect();
+        own.sort_unstable();
 
         let mut activity: HashMap<NodeIx, Activity> = HashMap::new();
         let mut authors: BTreeMap<&str, (String, Commits)> = BTreeMap::new();
         let mut history: Vec<HistoryRow> = Vec::new();
         let mut shown: HashSet<(u32, u32)> = HashSet::new();
-        for e in self.events.iter().rev().filter(|e| inside.contains(&e.node)) {
+        for e in own.iter().rev().map(|&i| &m.events[i as usize]) {
             // Credit the node and whichever of its children holds the event.
             let mut at = e.node;
             let mut credited = vec![n];
             while at != n {
-                let parent = self.graph.node(at).parent.expect("inside the subtree");
+                let parent = m.graph.node(at).parent.expect("inside the subtree");
                 if parent == n {
                     credited.push(at);
                 }
@@ -900,19 +991,19 @@ impl Model {
             for c in credited {
                 let a = activity.entry(c).or_default();
                 a.commits.insert((e.repo, e.commit));
-                a.authors.insert(self.author(e));
+                a.authors.insert(m.author(e));
                 a.last = a.last.max(Some(e.time));
             }
-            let r = &self.repos[e.repo as usize];
+            let r = &m.repos[e.repo as usize];
             let c = &r.commits[e.commit as usize];
             let share =
                 authors.entry(&c.email).or_insert_with(|| (c.author.clone(), HashSet::new()));
             share.1.insert((e.repo, e.commit));
             if shown.insert((e.repo, e.commit)) && history.len() < history_limit {
                 history.push(HistoryRow {
-                    commit: self.commit_ref(r, e.commit),
+                    commit: m.commit_ref(r, e.commit),
                     verb: match e.verb {
-                        _ if e.node != n => "modified",
+                        _ if e.node != n || e.gone => "modified",
                         Verb::Added => "added",
                         Verb::Modified => "modified",
                         Verb::Removed => "removed",
@@ -922,21 +1013,21 @@ impl Model {
                 });
             }
         }
-        let outside_users = |m: NodeIx| {
-            let within = if m == n { inside.clone() } else { self.subtree(m) };
+        let outside_users = |of: NodeIx| {
+            let within = if of == n { inside.clone() } else { m.subtree(of) };
             within
                 .iter()
-                .flat_map(|&x| self.adjacency.neighbors(x, Direction::Dependents))
+                .flat_map(|&x| m.adjacency.neighbors(x, Direction::Dependents))
                 .filter(|d| !within.contains(d))
                 .collect::<HashSet<_>>()
                 .len() as u32
         };
-        let row = |m: NodeIx| {
-            let node = self.graph.node(m);
-            let (h, a) = (rolled[m as usize], activity.get(&m));
+        let row = |of: NodeIx| {
+            let node = m.graph.node(of);
+            let (h, a) = (self.now[of as usize], activity.get(&of));
             HotRow {
                 id: node.id(),
-                name: if node.kind == NodeKind::File { node.name.clone() } else { self.label(m) },
+                name: if node.kind == NodeKind::File { node.name.clone() } else { m.label(of) },
                 kind: node.kind.name(),
                 repo: node.repo.clone(),
                 path: node.path.clone(),
@@ -945,41 +1036,53 @@ impl Model {
                 delta: round(to_f64(h.delta)),
                 dev: round(to_f64(h.dev())),
                 score: round(to_f64(h.dev())),
-                momentum: momentum(h.dev(), long[m as usize].dev()).map(round),
+                momentum: momentum(h.dev(), self.long[of as usize].dev()).map(round),
                 commits: a.map_or(0, |a| a.commits.len() as u32),
                 authors: a.map_or(0, |a| a.authors.len() as u32),
                 last_touched: a.and_then(|a| a.last),
-                dependents: outside_users(m),
-                pending: self.pending.contains(&m),
+                dependents: outside_users(of),
+                pending: m.pending.contains(&of),
             }
         };
-        let mut children: Vec<HotRow> = self.children[n as usize].iter().map(|&c| row(c)).collect();
+        let mut children: Vec<HotRow> = m.children[n as usize].iter().map(|&c| row(c)).collect();
         children.sort_by(|a, b| b.dev.total_cmp(&a.dev).then_with(|| a.line.cmp(&b.line)));
 
         let (mut uses, mut used_by) = (BTreeMap::new(), BTreeMap::new());
-        for (s, d, kind, ev) in self.graph.edges.iter().filter(|e| e.2.is_dependency()) {
-            let (side, other) = match (inside.contains(&s), inside.contains(&d)) {
-                (true, false) => (&mut uses, d),
-                (false, true) => (&mut used_by, s),
-                _ => continue,
-            };
-            let entry = side.entry((other, kind)).or_insert(Link {
-                id: self.graph.node(other).id(),
-                name: self.label(other),
+        let link = |side: &mut BTreeMap<_, Link>, other: NodeIx, kind: EdgeKind, ev: Evidence| {
+            let entry = side.entry((other, kind)).or_insert_with(|| Link {
+                id: m.graph.node(other).id(),
+                name: m.label(other),
                 kind: kind.name(),
                 provenance: ev.provenance.name(),
                 count: 0,
             });
             entry.count += ev.count;
+        };
+        for &x in &inside {
+            for (direction, side) in
+                [(Direction::Dependencies, &mut uses), (Direction::Dependents, &mut used_by)]
+            {
+                for &other in
+                    m.adjacency.neighbors(x, direction).iter().filter(|o| !inside.contains(o))
+                {
+                    let (s, d) =
+                        if direction == Direction::Dependencies { (x, other) } else { (other, x) };
+                    for kind in EdgeKind::ALL.into_iter().filter(|k| k.is_dependency()) {
+                        if let Some(ev) = m.graph.edges.get(s, d, kind) {
+                            link(side, other, kind, ev);
+                        }
+                    }
+                }
+            }
         }
-        let ordered = |m: BTreeMap<_, Link>| {
-            let mut v: Vec<Link> = m.into_values().collect();
+        let ordered = |side: BTreeMap<_, Link>| {
+            let mut v: Vec<Link> = side.into_values().collect();
             v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.id.cmp(&b.id)));
             v
         };
 
         let roots: Vec<NodeIx> = inside.iter().copied().collect();
-        let reach = self.adjacency.closure(&roots, Direction::Dependents, MAX_BLAST_DEPTH);
+        let reach = m.adjacency.closure(&roots, Direction::Dependents, MAX_BLAST_DEPTH);
         let mut blast_radius = Vec::new();
         for &d in reach.values().filter(|d| **d > 0) {
             if blast_radius.len() < d as usize {
@@ -988,26 +1091,18 @@ impl Model {
             blast_radius[d as usize - 1] += 1;
         }
 
-        let mut authors: Vec<AuthorShare> = authors
+        let mut people: Vec<AuthorShare> = authors
             .into_values()
             .map(|(name, c)| AuthorShare { name, commits: c.len() as u32 })
             .collect();
-        authors.sort_by(|a, b| b.commits.cmp(&a.commits).then_with(|| a.name.cmp(&b.name)));
+        people.sort_by(|a, b| b.commits.cmp(&a.commits).then_with(|| a.name.cmp(&b.name)));
 
-        let in_flight_on = self
-            .repos
-            .iter()
-            .flat_map(|r| r.branches.iter().map(move |b| (r, b)))
-            .filter(|(r, b)| {
-                r.state(b, self.latest) == "active"
-                    && b.work.touched.keys().any(|k| inside.contains(k))
-            })
-            .map(|(_, b)| b.name.clone())
-            .collect();
+        let in_flight_on: BTreeSet<&str> =
+            inside.iter().filter_map(|x| self.in_flight.get(x)).flatten().copied().collect();
         Detail {
             row: row(n),
             end: node.end,
-            parent: node.parent.map(|p| self.graph.node(p).id()),
+            parent: node.parent.map(|p| m.graph.node(p).id()),
             language: node.language.map(|l| l.name()),
             vendored: node.vendored,
             generated: node.generated,
@@ -1015,29 +1110,13 @@ impl Model {
             children,
             uses: ordered(uses),
             used_by: ordered(used_by),
-            calls_may_be_missing: self.calls_may_be_missing(n),
+            calls_may_be_missing: node.kind == NodeKind::Method
+                && (too_common(method_key(node).2) || self.methods[&method_key(node)] > 1),
             blast_radius,
-            authors,
+            people,
             history,
-            in_flight_on,
+            in_flight_on: in_flight_on.into_iter().map(str::to_string).collect(),
         }
-    }
-}
-
-impl Model {
-    fn calls_may_be_missing(&self, n: NodeIx) -> bool {
-        let last = |qual: &str| qual.rsplit('.').next().unwrap_or(qual).to_string();
-        let node = self.graph.node(n);
-        let name = last(&node.name);
-        node.kind == NodeKind::Method
-            && (too_common(&name)
-                || self.graph.nodes.iter().enumerate().any(|(i, other)| {
-                    i != n as usize
-                        && other.kind == NodeKind::Method
-                        && other.language == node.language
-                        && other.repo == node.repo
-                        && last(&other.name) == name
-                }))
     }
 }
 
@@ -1082,7 +1161,8 @@ impl Model {
         depth: u32,
         limit: usize,
     ) -> Neighborhood {
-        let roots: Vec<NodeIx> = self.subtree(n).into_iter().collect();
+        let inside = self.subtree(n);
+        let roots: Vec<NodeIx> = inside.iter().copied().collect();
         let reached = self.adjacency.closure(&roots, direction, depth);
         let heat = self.roll_up(self.heat(self.latest, DEFAULT_HALF_LIFE));
         let mut order: Vec<(u32, NodeIx)> = reached
@@ -1090,7 +1170,7 @@ impl Model {
             .filter(|(m, d)| {
                 *d > 0
                     || *m == n
-                    || self.adjacency.neighbors(*m, direction).iter().any(|x| !roots.contains(x))
+                    || self.adjacency.neighbors(*m, direction).iter().any(|x| !inside.contains(x))
             })
             .map(|(m, d)| (d, m))
             .collect();
@@ -1146,8 +1226,9 @@ pub struct Map {
     pub edges: Vec<[u32; 4]>,
     pub edge_kinds: Vec<&'static str>,
     pub provenances: Vec<&'static str>,
-    /// `[node, time, weight per mille, dev]` in time order. Decay is left to the viewer,
-    /// which is what lets it replay history smoothly.
+    /// `[node, time, weight in millionths, dev]` in time order. Decay is left to the viewer,
+    /// which is what lets it replay history smoothly. In a long history the oldest events
+    /// are added up per node and period, so none is missing but their times are coarse.
     pub events: Vec<[i64; 4]>,
     pub latest: i64,
     /// Nodes left out because of the limit, folded into their nearest shown ancestor.
@@ -1171,6 +1252,35 @@ pub struct MapNode {
 }
 
 const MAX_MAP_EVENTS: usize = 60_000;
+
+/// Fit events into about `limit` rows. The newest half of them stay as they are; older ones
+/// are summed per node and period, with the period growing until they fit. A sum is dated at
+/// the end of what it covers, so nothing shows before it happened.
+fn condense(events: Vec<[i64; 4]>, limit: usize) -> Vec<[i64; 4]> {
+    if events.len() <= limit {
+        return events;
+    }
+    let (old, recent) = events.split_at(events.len() - limit / 2);
+    let mut period = DAY;
+    loop {
+        let mut sums: BTreeMap<(i64, i64, i64), (i64, i64)> = BTreeMap::new();
+        for &[node, time, weight, dev] in old {
+            let sum = sums.entry((time.div_euclid(period), node, dev)).or_insert((time, 0));
+            *sum = (sum.0.max(time), sum.1 + weight);
+        }
+        // Ten-year periods are as good as one: then the number of nodes is the limit.
+        if sums.len() <= limit - recent.len() || period > 3650 * DAY {
+            let mut out: Vec<[i64; 4]> = sums
+                .into_iter()
+                .map(|((_, node, dev), (time, weight))| [node, time, weight, dev])
+                .collect();
+            out.sort_by_key(|e| e[1]);
+            out.extend(recent);
+            return out;
+        }
+        period *= 2;
+    }
+}
 
 impl Model {
     pub fn map(&self, limit: usize) -> Map {
@@ -1243,19 +1353,17 @@ impl Model {
                 ]);
             }
         }
-        let from = self.events.len().saturating_sub(MAX_MAP_EVENTS);
-        let events = self.events[from..]
+        let events: Vec<[i64; 4]> = self
+            .events
             .iter()
             .filter_map(|e| {
                 let weight = to_f64(cgraph_core::heat::breadth(cgraph_core::heat::ONE, e.breadth));
-                Some([
-                    i64::from(shown(e.node)?),
-                    e.time,
-                    (weight * 1000.0) as i64,
-                    i64::from(e.dev),
-                ])
+                // Never nothing, however many symbols shared the commit.
+                let weight = ((weight * 1e6).round() as i64).max(1);
+                Some([i64::from(shown(e.node)?), e.time, weight, i64::from(e.dev)])
             })
             .collect();
+        let events = condense(events, MAX_MAP_EVENTS);
         Map {
             nodes: kept
                 .iter()
@@ -1276,7 +1384,7 @@ impl Model {
                         pending: self.pending.contains(&n),
                         muted: !self.is_code(n)
                             || (node.kind == NodeKind::File && node.language.is_none())
-                            || node.repo.starts_with(EXTERNAL),
+                            || node.kind == NodeKind::External,
                     }
                 })
                 .collect(),
@@ -1324,5 +1432,27 @@ impl Model {
             })
             .collect();
         Some(Source { path: file.path.clone(), text, spans })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::condense;
+
+    #[test]
+    fn a_long_history_is_condensed_not_cut() {
+        let events: Vec<[i64; 4]> =
+            (0..10_000).map(|i| [i % 7, i * 5_000, 1 + i % 3, i % 2]).collect();
+        let total = |list: &[[i64; 4]], node| -> i64 {
+            list.iter().filter(|e| e[0] == node).map(|e| e[2]).sum()
+        };
+        let small = condense(events.clone(), 1_000);
+        assert!(small.len() <= 1_000);
+        assert!(small.is_sorted_by_key(|e| e[1]));
+        assert_eq!(small[small.len() - 500..], events[9_500..]);
+        for node in 0..7 {
+            assert_eq!(total(&small, node), total(&events, node));
+        }
+        assert_eq!(condense(events.clone(), 10_000), events);
     }
 }

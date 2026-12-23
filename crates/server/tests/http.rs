@@ -26,6 +26,10 @@ fn files(body: &str) -> Files {
 }
 
 fn site() -> Site {
+    site_with(|_| {})
+}
+
+fn site_with(also: impl FnOnce(&mut dyn cgraph_store::Store)) -> Site {
     let scratch = Scratch::new();
     let root = scratch.commit(&[], &files("pass"), "start");
     let tip = scratch.commit(&[root], &files("x += 1"), "count up");
@@ -33,6 +37,7 @@ fn site() -> Site {
     let store = scratch.dir.path().join("index.db").to_str().unwrap().to_string();
     let mut writer = cgraph_store::open(&store).unwrap();
     index(writer.as_mut(), scratch.path(), &Options::default(), &|_, _| {}).unwrap();
+    also(writer.as_mut());
     drop(writer);
 
     let config = Config {
@@ -107,6 +112,7 @@ fn every_route_answers_and_says_what_it_should() {
     let hot = site.json("/api/hot");
     assert_eq!(hot[0]["id"], "repo:lib.py::helper");
     let detail = site.json("/api/detail?id=repo:lib.py::helper");
+    assert_eq!((&detail["authors"], &detail["people"][0]["name"]), (&1.into(), &"Ada".into()));
     assert_eq!(detail["used_by"][0]["id"], "repo:app.py::main");
     assert_eq!(site.get("/api/detail?id=repo:nope").status, 404);
     assert_eq!(site.get("/api/hot?half_life_days=soon").status, 400);
@@ -175,4 +181,79 @@ fn a_commit_reaches_an_open_page() {
     let second = tick();
     assert!(second["generation"].as_i64() > first["generation"].as_i64());
     assert_eq!(second["pulse"], serde_json::json!(["repo:lib.py::helper"]));
+}
+
+/// A page that loaded just before a publication has to be able to notice.
+#[test]
+fn answers_say_which_index_they_came_from() {
+    let site = site();
+    let line = |head: &str| {
+        let found = head.lines().find_map(|l| l.strip_prefix("x-cgraph-generation: "));
+        found.unwrap_or_else(|| panic!("{head}")).to_string()
+    };
+    let now = cgraph_store::open_read_only(&site.store).unwrap().generation().unwrap();
+    assert_eq!(line(&site.get("/api/overview").head), now.to_string());
+}
+
+#[test]
+fn a_missing_clone_does_not_stop_the_others() {
+    let gone = Scratch::new();
+    gone.branch("trunk", gone.commit(&[], &files("pass"), "a"));
+    let site = site_with(|store| {
+        let options = Options { name: Some("a-gone".into()), ..Default::default() };
+        index(store, gone.path(), &options, &|_, _| {}).unwrap();
+        std::fs::remove_dir_all(gone.path()).unwrap();
+    });
+    let tip = site.scratch.repo.refname_to_id("refs/heads/trunk").unwrap();
+    site.scratch.branch("trunk", site.scratch.commit(&[tip], &files("x += 2"), "more"));
+    let up_to_date = || {
+        site.json("/api/reverts?limit=1").is_array()
+            && site.json("/api/detail?id=repo:lib.py::helper")["commits"] == 3
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !up_to_date() {
+        assert!(std::time::Instant::now() < deadline, "the watcher gave up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_export_is_complete_and_leaves_nothing_behind() {
+    let s = Scratch::new();
+    // Hot, but past the rows and nodes a live page asks for.
+    let many: String = (0..7_000).map(|i| format!("def f{i}(): return {i}\n")).collect();
+    let mut all = files("pass");
+    all.insert("many.py".into(), many);
+    let root = s.commit(&[], &all, "many");
+    s.branch("trunk", root);
+    let out = s.dir.path().join("site");
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(out.join("data").join(name)).unwrap()).unwrap()
+    };
+    cgraph_server::export(&s.model(), &out).unwrap();
+    let ids = read("ids.json");
+    let ids: Vec<&str> = ids.as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
+    let hot = read("hot-dev-symbol.json");
+    assert!(hot.as_array().unwrap().len() > 7_000);
+    for row in hot.as_array().unwrap().iter().step_by(500) {
+        let id = row["id"].as_str().unwrap();
+        let at = ids.iter().position(|i| *i == id).unwrap();
+        let shard = read(&format!("detail-{}.json", at / 40));
+        assert_eq!(shard[id]["id"], id);
+        assert!(shard[id]["authors"].is_number() && shard[id]["people"].is_array());
+    }
+    // Every change is on the map, however many symbols shared its commit.
+    let map = read("map.json");
+    assert!(map["events"].as_array().unwrap().iter().all(|e| e[2].as_i64().unwrap() > 0));
+
+    std::fs::write(out.join("data/detail-mine.json"), "kept").unwrap();
+    s.branch("trunk", s.commit(&[root], &files("pass"), "fewer"));
+    cgraph_server::export(&s.model(), &out).unwrap();
+    let left = std::fs::read_dir(out.join("data")).unwrap();
+    let mut shards: Vec<String> = left
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("detail-"))
+        .collect();
+    shards.sort();
+    assert_eq!(shards, ["detail-0.json", "detail-mine.json"]);
 }

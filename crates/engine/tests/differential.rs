@@ -56,6 +56,10 @@ enum Op {
     Delete {
         branch: u8,
     },
+    /// Cut history off at trunk's parent, or make it whole again.
+    Shallow {
+        cut: bool,
+    },
     /// Index incrementally at this point.
     Index,
 }
@@ -73,6 +77,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => b().prop_map(|branch| Op::Revert { branch }),
         1 => b().prop_map(|branch| Op::Rewind { branch }),
         1 => b().prop_map(|branch| Op::Delete { branch }),
+        1 => any::<bool>().prop_map(|cut| Op::Shallow { cut }),
         3 => Just(Op::Index),
     ]
 }
@@ -195,6 +200,14 @@ impl World {
                 self.tips[branch as usize] = None;
                 self.s.delete(["", "x", "y", "z"][branch as usize]);
             }
+            Op::Shallow { cut } => {
+                let file = self.s.repo.path().join("shallow");
+                let tip = self.s.repo.find_commit(self.tips[0].unwrap()).unwrap();
+                match (cut, tip.parent_ids().next()) {
+                    (true, Some(p)) => std::fs::write(file, format!("{p}\n")).unwrap(),
+                    _ => drop(std::fs::remove_file(file)),
+                }
+            }
             _ => {}
         }
     }
@@ -251,7 +264,8 @@ proptest! {
         let merges = m.repos[0].partition.trunk.len()
             - m.repos[0].commits.iter().filter(|c| c.parents.len() < 2)
                 .filter(|c| m.repos[0].partition.trunk.contains(m.repos[0].find(c.oid).unwrap())).count();
-        if merges == 0 {
+        let whole = m.repos[0].commits.iter().all(|c| !c.boundary);
+        if merges == 0 && whole {
             prop_assert_eq!(t.buckets.last().unwrap().symbols, alive);
         }
         m.map(20);

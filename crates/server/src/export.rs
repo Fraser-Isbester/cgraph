@@ -10,6 +10,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// Nodes with a page of their own: what is on the map, then the rest by the same ranking.
+const DETAILS: usize = 50_000;
+
 /// Details per file. One file each would be thousands of tiny requests' worth of files, one
 /// file for all would be megabytes before anything shows.
 const SHARD: usize = 40;
@@ -27,6 +30,7 @@ pub fn export(model: &Model, out: &Path) -> Result<()> {
         };
         std::fs::write(out.join(name), body)?;
     }
+    forget_details(&data)?;
     let write = |name: &str, value: &dyn erased::Json| -> Result<()> {
         std::fs::write(data.join(name), value.json()?).with_context(|| format!("writing {name}"))
     };
@@ -41,20 +45,37 @@ pub fn export(model: &Model, out: &Path) -> Result<()> {
         for (level_name, level) in
             [("symbol", Level::Symbol), ("file", Level::File), ("dir", Level::Directory)]
         {
-            let query = HotQuery { lens, level, limit: 200, ..HotQuery::default() };
+            // Everything, because the page filters what it is given.
+            let query = HotQuery { lens, level, limit: usize::MAX, ..HotQuery::default() };
             write(&format!("hot-{lens_name}-{level_name}.json"), &model.hot(&query))?;
         }
     }
-    let map = model.map(MAP_NODES);
-    for (i, shard) in map.nodes.chunks(SHARD).enumerate() {
-        let mut details = BTreeMap::new();
-        for node in shard {
-            let n = model.graph.find(&node.id).context("map nodes come from the graph")?;
-            details.insert(&node.id, model.detail(n, DEFAULT_HALF_LIFE, HISTORY_ROWS));
+    write("map.json", &model.map(MAP_NODES))?;
+    let details = model.details(DEFAULT_HALF_LIFE);
+    let ids: Vec<String> = model.map(DETAILS).nodes.into_iter().map(|n| n.id).collect();
+    for (i, shard) in ids.chunks(SHARD).enumerate() {
+        let mut out = BTreeMap::new();
+        for id in shard {
+            let n = model.graph.find(id).context("map nodes come from the graph")?;
+            out.insert(id, details.of(n, HISTORY_ROWS));
         }
-        write(&format!("detail-{i}.json"), &details)?;
+        write(&format!("detail-{i}.json"), &out)?;
     }
-    write("map.json", &map)?;
+    write("ids.json", &ids)?;
+    Ok(())
+}
+
+/// Every other file is overwritten, but an earlier, larger export has shards this one will
+/// not reach, and those could hold what has since been removed from the code.
+fn forget_details(data: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(data)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let number = name.strip_prefix("detail-").and_then(|n| n.strip_suffix(".json"));
+        if number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
     Ok(())
 }
 

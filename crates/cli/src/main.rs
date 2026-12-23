@@ -115,7 +115,11 @@ fn progress(done: usize, total: usize) {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    let here = cli.repo.clone().unwrap_or_else(|| PathBuf::from("."));
+    // For real, as `git -C` does, so that every relative path on the command line agrees.
+    if let Some(dir) = &cli.repo {
+        std::env::set_current_dir(dir).with_context(|| format!("entering {}", dir.display()))?;
+    }
+    let here = PathBuf::from(".");
     let out = Out::new(cli.json);
     if let Command::Index { paths, name, trunk, rebuild, verify } = cli.command {
         let paths = if paths.is_empty() { vec![here] } else { paths };

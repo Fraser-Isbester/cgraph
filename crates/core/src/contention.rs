@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct BranchWork {
     pub tip: CommitIx,
     pub touched: BTreeMap<KeyIx, Vec<CommitIx>>,
+    /// Commits of other branches that this one carries under another id, such as a
+    /// cherry-pick. Sharing a change is not a conflict over it.
+    pub copies: Vec<CommitIx>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +36,14 @@ struct Independence {
 
 impl Independence {
     fn new(dag: &Dag, work: &[BranchWork]) -> Self {
-        Independence { reach: work.iter().map(|w| dag.reachable([w.tip])).collect() }
+        let reach = |w: &BranchWork| {
+            let mut set = dag.reachable([w.tip]);
+            for &c in &w.copies {
+                set.insert(c);
+            }
+            set
+        };
+        Independence { reach: work.iter().map(reach).collect() }
     }
 
     /// Both branches have a touching commit the other does not contain. A branch stacked on
@@ -108,7 +118,11 @@ mod tests {
     use super::*;
 
     fn work(tip: u32, touched: &[(u32, &[u32])]) -> BranchWork {
-        BranchWork { tip, touched: touched.iter().map(|&(k, c)| (k, c.to_vec())).collect() }
+        BranchWork {
+            tip,
+            touched: touched.iter().map(|&(k, c)| (k, c.to_vec())).collect(),
+            copies: vec![],
+        }
     }
 
     //      1 --- 2      branch A, then B stacked on A
@@ -128,6 +142,12 @@ mod tests {
     fn parallel_branches_do() {
         let w = [work(1, &[(7, &[1])]), work(2, &[(7, &[1]), (8, &[2])]), work(3, &[(7, &[3])])];
         assert_eq!(overlaps(&dag(), &w), vec![Overlap { key: 7, branches: vec![0, 1, 2] }]);
+    }
+
+    #[test]
+    fn a_cherry_picked_change_is_shared_not_contended() {
+        let copy = BranchWork { copies: vec![1], ..work(3, &[(7, &[1])]) };
+        assert!(overlaps(&dag(), &[work(1, &[(7, &[1])]), copy]).is_empty());
     }
 
     #[test]

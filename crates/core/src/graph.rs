@@ -73,6 +73,15 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
+    pub const ALL: [EdgeKind; 6] = [
+        EdgeKind::Contains,
+        EdgeKind::Imports,
+        EdgeKind::Calls,
+        EdgeKind::References,
+        EdgeKind::Implements,
+        EdgeKind::DependsOn,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             EdgeKind::Contains => "contains",
