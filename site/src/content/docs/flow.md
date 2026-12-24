@@ -17,7 +17,7 @@ on. A team that squashes and deletes branches will see a low number there, and s
 the median. cgraph could ask the forge, and does not: git is the only source. To raise coverage, keep merged branches
 until the next fetch without `--prune`, or merge with merge commits.
 
-Work that never touched git, such as time in review before the first push, is not in here.
+Time spent before the first commit is not in here, because git has no record of it.
 
 ## Contention
 

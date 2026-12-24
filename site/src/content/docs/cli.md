@@ -22,7 +22,7 @@ brings the index up to date first, so there is nothing to run before them.
 | `dev` | activity on every branch, trunk included (default) |
 | `ci` | activity that has reached trunk |
 | `delta` | activity that has not |
-| `risk` | activity on every branch, times log₂(1 + direct users). Symbols only |
+| `risk` | activity on every branch, times log₂(1 + direct users). |
 
 ## Exit codes
 
