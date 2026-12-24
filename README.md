@@ -17,6 +17,12 @@ cgraph hot       # what is being worked on
 cgraph serve     # the same, as a live map
 ```
 
+Or connect it to a coding agent over MCP:
+
+```sh
+claude mcp add cgraph -- cgraph mcp
+```
+
 - **Structure, not lines.** Reformatting, comments, renames and moves carry no heat.
 - **Only git.** No forge API, tokens or network. Squashes and reverts are recognised by content.
 - **Trunk and everything else.** See work in flight, and branches about to collide.
