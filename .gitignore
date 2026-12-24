@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 node_modules
 /e2e/shots
+dist
+.astro
+.wrangler

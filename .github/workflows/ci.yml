@@ -137,6 +137,11 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium-headless-shell
           node smoke.mjs ../target/debug/cgraph shots
+      - name: The command reference matches --help
+        working-directory: site
+        run: |
+          npm ci
+          npm run cli -- --check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with: { name: screenshots, path: e2e/shots, if-no-files-found: ignore }

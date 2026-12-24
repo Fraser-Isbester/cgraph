@@ -1,0 +1,22 @@
+---
+import Entry from "labs/theme/Entry.astro";
+import { getImage, Image } from "astro:assets";
+import map from "../../../assets/map.jpg";
+
+const card = await getImage({ src: map, width: 1200, format: "jpg" });
+---
+
+<Entry title="See where a codebase is alive." install="brew install --cask fraser-isbester/tap/cgraph" image={card.src}>
+  <p>
+    cgraph reads git history, works out which functions each commit really changed, and maps them.
+    Run <code>cgraph serve</code> in any repository.
+  </p>
+  <Image
+    slot="picture"
+    src={map}
+    widths={[720, 1440, 2880]}
+    sizes="(max-width: 90rem) 92vw, 90rem"
+    loading="eager"
+    alt="The cgraph map of Flask, Werkzeug, Jinja and Click. Click and Werkzeug glow orange where work is happening; Flask and Jinja are mostly dark. A list on the right ranks the hottest functions."
+  />
+</Entry>

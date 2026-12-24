@@ -1,0 +1,16 @@
+{
+  "name": "cgraph-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build && labs-links cgraph",
+    "cli": "labs-cli-docs ../target/debug/cgraph src/content/docs/cli.md"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.4",
+    "astro": "^7.5.3",
+    "labs": "git+https://github.com/Fraser-Isbester/labs.git#97bdfb60a500e108a44053d0e032b8c7093e1855",
+    "wrangler": "^4.177.0"
+  }
+}

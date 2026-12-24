@@ -32,7 +32,8 @@ claude mcp add cgraph -- cgraph mcp
 
 Python, Go and Rust are read down to functions and types. Other files count as whole files.
 
-[Design and proofs](docs/design.md) · [Contributing](CONTRIBUTING.md) ·
+[Documentation](https://fraser.isbester.com/labs/cgraph/) ·
+[Design and proofs](site/src/content/docs/design.md) · [Contributing](CONTRIBUTING.md) ·
 [Changelog](CHANGELOG.md)
 
 MIT licensed.
