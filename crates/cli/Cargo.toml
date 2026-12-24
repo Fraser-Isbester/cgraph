@@ -1,6 +1,6 @@
 [package]
 name = "cgraph"
-description = "See where a codebase is alive: a structural code graph with activity heat, from git alone"
+description = "See which code is changing, from git history, in a graph of functions, types and files"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -10,7 +10,7 @@
   "dependencies": {
     "@astrojs/starlight": "^0.43.4",
     "astro": "^7.5.3",
-    "labs": "git+https://github.com/Fraser-Isbester/labs.git#97bdfb60a500e108a44053d0e032b8c7093e1855",
+    "labs": "git+https://github.com/Fraser-Isbester/labs.git#02aaeda7ac98014fc708408281343f92c9e81766",
     "wrangler": "^4.177.0"
   }
 }

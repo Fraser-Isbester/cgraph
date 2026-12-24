@@ -1,6 +1,6 @@
 ---
 title: Coding agents
-description: Give an agent the graph over the Model Context Protocol.
+description: Connect a coding agent to cgraph over the Model Context Protocol.
 ---
 
 `cgraph mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over standard
@@ -20,7 +20,7 @@ For anything that reads a JSON configuration:
 }
 ```
 
-## What it can ask
+## Tools
 
 | Tool | Answers |
 | --- | --- |
@@ -35,7 +35,7 @@ Every tool only reads. Answers are short text with ids and line numbers, cut to 
 leaves room for work, and each says when there was more. The index catches up with git before each
 answer.
 
-## What it cannot tell
+## Limitations
 
 Edges come from syntax and import rules, not from a compiler. A call through an interface, a
 callback or reflection may be missing, and a match made by name alone says `inferred`. When

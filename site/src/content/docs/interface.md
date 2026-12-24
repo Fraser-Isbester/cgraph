@@ -58,7 +58,7 @@ The map needs WebGL 2. The other pages do not.
 - **Branches** lists unlanded work and where it overlaps.
 - **Flow** has throughput, cycle time, reverts, growth, and files that change together.
 
-## Publish it
+## Static export
 
 ```sh
 cgraph export ./site-dir
@@ -68,7 +68,7 @@ writes the same interface as static files, with the data in them. It needs a web
 source view. An export contains symbol names, commit
 subjects and author names, but no source code and no email addresses.
 
-## Who can reach it
+## Access
 
 The server listens on `127.0.0.1`. Every route is a `GET` and the index is opened read-only, so
 nothing sent to it can change anything. It also refuses requests for unfamiliar host names, which

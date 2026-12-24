@@ -25,19 +25,19 @@ better definition never needs a migration.
 **Cycle time comes from git alone.** The plan left open whether to import pull request metadata to
 see squash merges. cgraph matches squashes by content, says how much of the arriving work its
 number covers, and leaves the rest unmeasured. Importing metadata would add a second source of truth to save a number
-that is already honest about its limits.
+whose coverage is already reported.
 
-**The map is a full exploration tool.** The alternative was a ranked table with small graphs.
+**The map is interactive.** The alternative was a ranked table with small graphs.
 Seeing where activity sits in the structure is the reason to have a graph at all. All map heat is computed in
 the browser from raw events, so moving through time needs no server.
 
-**Proofs where they pay, enumeration and fuzzing elsewhere.** Bounded model checking suits integer
+**Proofs cover arithmetic; tests cover the graph algorithms.** Bounded model checking suits integer
 arithmetic and merge algebra. It does not cope with code that allocates and hashes, so the graph
 algorithms are checked against naive models on every small commit graph instead.
 
-**Trunk is configuration or fact, never a guess.** No branch name means anything to cgraph.
+**Trunk is never inferred from a branch name.** It comes from configuration, the remote's default or the current branch.
 
-**Symbols are followed, not re-identified.** A rename is recorded as a move at a commit, and the
+**Symbols are tracked across renames.** A rename is recorded as a move at a commit, and the
 past is read through it. Nothing stored is rewritten.
 
 ## Invariants
@@ -60,7 +60,7 @@ past is read through it. Nothing stored is rewritten.
 conservation of heat, `dev ≥ ci`, and a rebuild from scratch compared by digest. Two indexes of the same refs
 have the same digest whatever path led to them.
 
-## Seams
+## Extension points
 
 - **`EdgeProvider`** takes edges from anything that knows more, such as a SCIP or LSIF index. Every
   edge carries its provenance, and better evidence outranks a guess without deleting anything.

@@ -1,6 +1,6 @@
 # cgraph
 
-See where a codebase is alive.
+See which code is changing, from git history.
 
 cgraph reads git history, works out which functions and types each commit really changed, and maps
 them as one graph you can watch, replay and question.

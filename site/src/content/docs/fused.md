@@ -1,6 +1,6 @@
 ---
-title: Several repositories
-description: Fuse repositories into one graph, share an index, and use cgraph in CI.
+title: Multiple repositories
+description: Index several repositories as one graph, share an index, and use cgraph in CI.
 ---
 
 Name a shared index and give it several repositories:
@@ -19,13 +19,13 @@ them.
 An import becomes an edge into another repository when the names line up: the module path in
 `go.mod`, the crate name in `Cargo.toml`, or the packages a Python project ships. The version you
 have locked does not matter, because cgraph links against what is on the other repository's trunk
-now. That makes the blast radius an answer to "who will this reach once they upgrade".
+now. So the graph shows what a change will affect once the other repository upgrades.
 
 A dependency that is not indexed appears as a package, with the versions your lockfiles pin. If it
 is vendored, the vendored files are in git and are read like any others.
 
 If two indexed repositories claim the same package name, each still sees its own, and everyone else
-is linked to the package and to neither repository. A wrong edge is worse than a missing one.
+is linked to the package and to neither repository, because cgraph cannot tell which one is meant.
 
 ## Names
 

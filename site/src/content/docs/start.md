@@ -33,7 +33,7 @@ cargo install --locked --git https://github.com/Fraser-Isbester/cgraph cgraph
 
 `cgraph` on crates.io is an unrelated package.
 
-## Look around
+## First commands
 
 Inside a repository:
 
@@ -49,7 +49,7 @@ up in your working tree, and deleting it loses nothing.
 Python, Go and Rust are read down to functions, methods and types. Files in other languages count
 as whole files.
 
-## Ask about one thing
+## Query one symbol
 
 ```sh
 cgraph show Server.run         # heat, users, history, authors, branches touching it
@@ -61,9 +61,9 @@ cgraph flow                    # how long work takes to reach trunk
 A name can be the end of an id, as long as only one thing matches. Full ids look like
 `repo:path/to/file.py::Class.method`.
 
-## Which branch is trunk
+## Trunk branch
 
-cgraph never guesses from names like `main` or `master`. It uses the first of these that exists:
+cgraph does not infer trunk from names like `main` or `master`. It uses the first of these that exists:
 
 1. what you pinned with `cgraph index --trunk <branch>`
 2. `git config cgraph.trunk <branch>`
@@ -72,7 +72,7 @@ cgraph never guesses from names like `main` or `master`. It uses the first of th
 
 If a clone predates a change of default branch, run `git remote set-head origin --auto`.
 
-## Clones made by CI
+## CI clones
 
 A shallow clone works but only knows the history it has, and the oldest commit in it is treated
 as a starting point, not as a burst of activity. Fetch everything for useful numbers; in GitHub

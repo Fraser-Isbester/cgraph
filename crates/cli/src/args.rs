@@ -3,7 +3,7 @@ use cgraph_engine::views::{Lens, Level};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-/// See where a codebase is alive.
+/// See which code is changing, from git history.
 ///
 /// cgraph reads git history, works out which functions and types each commit really
 /// changed, and links them into a graph. Everything comes from local git objects: no forge
