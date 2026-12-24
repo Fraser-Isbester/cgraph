@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT"
 repository = "https://github.com/Fraser-Isbester/cgraph"
-homepage = "https://github.com/Fraser-Isbester/cgraph"
+homepage = "https://fraser.isbester.com/labs/cgraph/"
 authors = ["Fraser Isbester"]
 
 [workspace.dependencies]

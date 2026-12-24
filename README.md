@@ -1,6 +1,6 @@
 # cgraph
 
-See where a codebase is alive.
+See which code is changing, from git history.
 
 cgraph reads git history, works out which functions and types each commit really changed, and maps
 them as one graph you can watch, replay and question.
@@ -32,7 +32,8 @@ claude mcp add cgraph -- cgraph mcp
 
 Python, Go and Rust are read down to functions and types. Other files count as whole files.
 
-[Design and proofs](docs/design.md) · [Contributing](CONTRIBUTING.md) ·
+[Documentation](https://fraser.isbester.com/labs/cgraph/) ·
+[Design and proofs](site/src/content/docs/design.md) · [Contributing](CONTRIBUTING.md) ·
 [Changelog](CHANGELOG.md)
 
 MIT licensed.

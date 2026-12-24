@@ -15,7 +15,18 @@ CGRAPH_FUZZ_CASES=2000 cargo test --release -p cgraph-engine --test differential
 cargo kani -p cgraph-core              # cargo install --locked kani-verifier && cargo kani setup
 CGRAPH_TEST_POSTGRES=postgres://… cargo test -p cgraph-store --features postgres
 (cd e2e && npm ci && node smoke.mjs)
-(cd site && npm ci && npm run demo && npm run build && npm run links)
+```
+
+The site is in `site`. `cli.md` is generated, so run `npm run cli` after changing an option:
+
+```sh
+cargo build && cd site && npm ci && npm run cli && npm run dev
+```
+
+The site's screenshots come from the running program. Retake them after the interface changes:
+
+```sh
+cargo build && cd e2e && npm ci && node screenshots.mjs
 ```
 
 ## Rules of the house
@@ -26,7 +37,7 @@ CGRAPH_TEST_POSTGRES=postgres://… cargo test -p cgraph-store --features postgr
 - When an answer would be a guess, leave it out or mark it. Never let it pass for a fact.
 - Changing how code is hashed or outlined means raising `EXTRACTOR_VERSION`.
 
-[Design and proofs](docs/design.md) explains why.
+[Design and proofs](site/src/content/docs/design.md) explains why.
 
 ## Releasing
 
