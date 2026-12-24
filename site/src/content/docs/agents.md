@@ -46,7 +46,7 @@ Uncommitted changes are invisible, because git has no record of them.
 
 ## Without MCP
 
-Every command takes `--json`, with the same content and ids:
+Every command that answers a question takes `--json`, with the same content and ids:
 
 ```sh
 cgraph graph parse_config --json

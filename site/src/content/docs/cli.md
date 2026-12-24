@@ -10,7 +10,8 @@ brings the index up to date first, so there is nothing to run before them.
 
 - `--db <FILE|URL>` or `CGRAPH_DB`: which index to use. The default is inside `.git`.
 - `-C, --repo <DIR>`: act as if started there. Relative paths, `--db` included, are read from there.
-- `--json`: one JSON document on standard output. Fields may be added in minor versions and are
+- `--json`: one JSON document on standard output, from every command that answers a question.
+  `serve`, `export`, `mcp` and `graph --format dot` or `mermaid` ignore it. Fields may be added in minor versions and are
   not renamed or removed.
 - `--frozen`: do not catch up with git first.
 
