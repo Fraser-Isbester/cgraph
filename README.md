@@ -1,4 +1,4 @@
-# cgraph
+# Code Graph (`cgraph`)
 
 See where a codebase is alive.
 
