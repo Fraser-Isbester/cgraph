@@ -9,6 +9,7 @@ use crate::model::DAY;
 use anyhow::{Context, Result, bail};
 use cgraph_lang::classify::{self, Class, file_name, parent};
 use cgraph_lang::unit;
+use cgraph_lang::uses::{self, Role};
 use cgraph_store::Oid;
 use git2::{ObjectType, Repository, Tree};
 use serde::Serialize;
@@ -108,6 +109,14 @@ pub(crate) struct Entry {
     pub go_program: bool,
     /// Kept for files that say how things fit together.
     pub text: Option<String>,
+    /// Of code: what it imports.
+    pub imports: Vec<(String, u32)>,
+    /// Of code: gRPC services it may serve or call.
+    pub roles: Vec<(String, Role, u32)>,
+    /// Of code: the environment variables it may read, as far as they look like some.
+    pub variables: HashSet<String>,
+    /// gRPC services it defines.
+    pub services: Vec<(String, u32)>,
 }
 
 pub(crate) struct Tip {
@@ -149,14 +158,67 @@ fn descend(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub fn survey(paths: &[PathBuf]) -> Result<Survey> {
-    let (repos, tips) = open_all(paths)?;
+/// A repository to read, and what an index already knows about it.
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    pub path: PathBuf,
+    pub name: Option<String>,
+    /// The branch that counts as trunk, when that is not for git to say.
+    pub trunk: Option<String>,
+}
+
+/// Every repository in `paths`, in a fixed order.
+pub fn sources(paths: &[PathBuf]) -> Result<Vec<Source>> {
+    let mut locations = BTreeSet::new();
+    for path in paths {
+        for found in repositories(path)? {
+            locations.insert(found.canonicalize().unwrap_or(found));
+        }
+    }
+    Ok(locations.into_iter().map(|path| Source { path, ..Source::default() }).collect())
+}
+
+/// Everything the answers are made from, read once.
+pub struct Ground {
+    pub(crate) tips: Vec<Tip>,
+    pub(crate) logs: Vec<Log>,
+}
+
+pub fn read(sources: &[Source]) -> Result<Ground> {
+    let mut names: HashSet<String> = sources.iter().filter_map(|s| s.name.clone()).collect();
+    let (mut tips, mut logs) = (Vec::new(), Vec::new());
+    for source in sources {
+        let location = source.path.display().to_string();
+        let repo = git::open(&source.path)?;
+        git::check_supported(&repo).with_context(|| location.clone())?;
+        let refs = git::refs(&repo, source.trunk.as_deref())?;
+        let base = git::default_name(&repo);
+        // Two clones can share a directory name. Ids may not.
+        let name = source.name.clone().unwrap_or_else(|| {
+            (1..)
+                .map(|n| if n == 1 { base.clone() } else { format!("{base}~{n}") })
+                .find(|n| !names.contains(n))
+                .expect("some number is free")
+        });
+        names.insert(name.clone());
+        let mut tip = read_tip(&repo, refs.trunk)?;
+        tip.facts.name = name;
+        tip.facts.location = location;
+        tip.facts.trunk = refs.trunk_name;
+        logs.push(log(&repo, refs.trunk)?);
+        tips.push(tip);
+    }
+    Ok(Ground { tips, logs })
+}
+
+pub fn survey(ground: &Ground) -> Survey {
+    let tips = &ground.tips;
     let mut systems = Vec::new();
     let mut classes: BTreeMap<Class, Tally> = BTreeMap::new();
     let mut unknown: HashMap<String, usize> = HashMap::new();
     let mut unowned = Tally::default();
     let mut histories = Vec::new();
-    for ((repo, trunk), tip) in repos.iter().zip(&tips) {
+    for (tip, log) in tips.iter().zip(&ground.logs) {
         for e in &tip.entries {
             let tally = classes.entry(e.class).or_default();
             tally.files += 1;
@@ -168,17 +230,19 @@ pub fn survey(paths: &[PathBuf]) -> Result<Survey> {
             }
         }
         let found = systems_of(tip, &mut unowned);
-        histories.push(history(repo, *trunk, &found)?);
+        let index: HashMap<&str, usize> =
+            found.iter().enumerate().map(|(i, s)| (s.dir.as_str(), i)).collect();
+        histories.push(log.past(found.len(), |path| owner(&index, path)));
         systems.push(found);
     }
-    let as_of = histories.iter().map(|h| h.newest).max().unwrap_or(0);
+    let as_of = ground.as_of();
     let mut systems: Vec<System> = systems
         .into_iter()
         .zip(histories)
-        .zip(&tips)
+        .zip(tips)
         .flat_map(|((found, history), tip)| {
             let shallow = tip.facts.shallow;
-            found.into_iter().zip(history.of).map(move |(s, h)| h.finish(s, as_of, shallow))
+            found.into_iter().zip(history).map(move |(s, h)| h.finish(s, as_of, shallow))
         })
         .collect();
     systems.sort_by(|a, b| {
@@ -191,40 +255,15 @@ pub fn survey(paths: &[PathBuf]) -> Result<Survey> {
     });
     let mut unknown: Vec<(String, usize)> = unknown.into_iter().collect();
     unknown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let repos = tips.into_iter().map(|t| t.facts).collect();
-    Ok(Survey { as_of, repos, classes, unknown, systems, unowned })
+    let repos = tips.iter().map(|t| t.facts.clone()).collect();
+    Survey { as_of, repos, classes, unknown, systems, unowned }
 }
 
-type Opened = (Repository, Option<Oid>);
-
-pub(crate) fn open_all(paths: &[PathBuf]) -> Result<(Vec<Opened>, Vec<Tip>)> {
-    let mut locations = BTreeSet::new();
-    for path in paths {
-        for found in repositories(path)? {
-            locations.insert(found.canonicalize().unwrap_or(found));
-        }
+impl Ground {
+    /// "Now": the newest commit anywhere in it.
+    pub fn as_of(&self) -> i64 {
+        self.logs.iter().map(|l| l.newest).max().unwrap_or(0)
     }
-    let mut names: HashSet<String> = HashSet::new();
-    let (mut repos, mut tips) = (Vec::new(), Vec::new());
-    for location in locations {
-        let repo = git::open(&location)?;
-        git::check_supported(&repo).with_context(|| location.display().to_string())?;
-        let refs = git::refs(&repo, None)?;
-        let base = git::default_name(&repo);
-        // Two clones can share a directory name. Ids may not.
-        let name = (1..)
-            .map(|n| if n == 1 { base.clone() } else { format!("{base}~{n}") })
-            .find(|n| !names.contains(n))
-            .expect("some number is free");
-        names.insert(name.clone());
-        let mut tip = read_tip(&repo, refs.trunk)?;
-        tip.facts.name = name;
-        tip.facts.location = location.display().to_string();
-        tip.facts.trunk = refs.trunk_name;
-        repos.push((repo, refs.trunk));
-        tips.push(tip);
-    }
-    Ok((repos, tips))
 }
 
 fn read_tip(repo: &Repository, trunk: Option<Oid>) -> Result<Tip> {
@@ -260,18 +299,24 @@ fn read_tip(repo: &Repository, trunk: Option<Oid>) -> Result<Tip> {
                 || classify::is_yaml(path) && class != Class::Generated
                 || file_name(path).starts_with(".env")
                 || classify::language(path) == Some("Shell")
+                || file_name(path).starts_with("tsconfig")
                 // What Terraform fills in for a container service.
                 || path.ends_with(".tpl")
                 || path.ends_with(".tftpl")
                 || path.ends_with(".json")
                     && class == Class::Config
                     && text.is_some_and(|t| t.len() < 100_000 && t.contains("\"image\"")));
+        let code = text.filter(|_| class == Class::Code);
         Ok(Entry {
             path: path.clone(),
             class,
             lines: text.map_or(0, |t| t.lines().count()),
             go_program: ours && text.is_some_and(|t| unit::is_go_program(path, t)),
             text: text.filter(|_| kept).map(str::to_string),
+            imports: code.map_or(Vec::new(), |t| uses::imports(path, t)),
+            variables: code.map_or(HashSet::new(), uses::variables),
+            roles: code.map_or(Vec::new(), |t| uses::roles(path, t)),
+            services: code.filter(|_| path.ends_with(".proto")).map_or(Vec::new(), uses::services),
         })
     })?;
     let facts = RepoFacts {
@@ -425,36 +470,52 @@ fn rust_program(path: &str) -> Option<&str> {
 }
 
 #[derive(Clone, Default)]
-struct Past {
-    commits: usize,
+pub(crate) struct Past {
+    pub commits: usize,
     times: Vec<i64>,
     authors: HashMap<String, usize>,
-    first: Option<i64>,
-    last: Option<i64>,
+    pub first: Option<i64>,
+    pub last: Option<i64>,
 }
 
 impl Past {
     fn finish(self, mut s: System, as_of: i64, shallow: bool) -> System {
         s.commits = self.commits;
-        s.recent_commits = self.times.iter().filter(|t| **t > as_of - RECENT).count();
+        s.recent_commits = self.recent(as_of);
         s.first = self.first.filter(|_| !shallow);
         s.last = self.last;
-        s.activity = match self.last {
-            Some(t) if t > as_of - RECENT => Activity::Active,
-            _ if shallow => Activity::Unknown,
-            Some(t) if t > as_of - DORMANT => Activity::Quiet,
-            _ => Activity::Dormant,
-        };
-        s.authors = self.authors.into_iter().collect();
-        s.authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        s.authors.truncate(5);
+        s.activity = activity(self.last, as_of, shallow);
+        s.authors = self.authors();
         s
+    }
+
+    pub fn recent(&self, as_of: i64) -> usize {
+        self.times.iter().filter(|t| **t > as_of - RECENT).count()
+    }
+
+    /// Those with the most commits.
+    pub fn authors(&self) -> Vec<(String, usize)> {
+        let mut authors: Vec<(String, usize)> =
+            self.authors.iter().map(|(a, n)| (a.clone(), *n)).collect();
+        authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        authors.truncate(5);
+        authors
     }
 }
 
-struct History {
-    of: Vec<Past>,
-    newest: i64,
+pub(crate) fn activity(last: Option<i64>, as_of: i64, shallow: bool) -> Activity {
+    match last {
+        Some(t) if t > as_of - RECENT => Activity::Active,
+        _ if shallow => Activity::Unknown,
+        Some(t) if t > as_of - DORMANT => Activity::Quiet,
+        _ => Activity::Dormant,
+    }
+}
+
+/// Whether `path` is `dir` or below it.
+pub(crate) fn is_within(path: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn is_bot(name: &str, email: &str) -> bool {
@@ -469,44 +530,100 @@ fn is_bot(name: &str, email: &str) -> bool {
             .any(|b| name.contains(b))
 }
 
-/// Who changed each system, and when. Merges are left out, as everywhere in cgraph, and
+/// Who changed which files of trunk, and when. Merges are left out, as everywhere in cgraph, and
 /// automation counts for nothing: a dependency bot keeps no system alive.
-fn history(repo: &Repository, trunk: Option<Oid>, systems: &[System]) -> Result<History> {
-    let mut out = History { of: vec![Past::default(); systems.len()], newest: 0 };
+#[derive(Default)]
+pub(crate) struct Log {
+    /// Every path that ever changed.
+    pub paths: Vec<String>,
+    pub authors: Vec<String>,
+    pub changes: Vec<Change>,
+    /// Time of the newest commit of any kind.
+    pub newest: i64,
+}
+
+pub(crate) struct Change {
+    pub time: i64,
+    pub author: u32,
+    /// Index into `Log::paths`, sorted.
+    pub files: Vec<u32>,
+}
+
+impl Log {
+    /// The history of `count` things, given which of them a path belongs to.
+    pub fn past(&self, count: usize, of: impl Fn(&str) -> Option<usize>) -> Vec<Past> {
+        let mut out = vec![Past::default(); count];
+        for (change, things) in self.changes.iter().zip(self.sets(of)) {
+            for i in things {
+                let past = &mut out[i as usize];
+                let time = change.time;
+                past.commits += 1;
+                past.times.push(time);
+                *past.authors.entry(self.authors[change.author as usize].clone()).or_default() += 1;
+                past.first = Some(past.first.map_or(time, |t| t.min(time)));
+                past.last = Some(past.last.map_or(time, |t| t.max(time)));
+            }
+        }
+        out
+    }
+
+    /// What each commit touched, sorted and without repeats.
+    pub fn sets(&self, of: impl Fn(&str) -> Option<usize>) -> Vec<Vec<u32>> {
+        let of: Vec<Option<u32>> = self.paths.iter().map(|p| of(p).map(|i| i as u32)).collect();
+        let set = |c: &Change| {
+            let mut set: Vec<u32> = c.files.iter().filter_map(|f| of[*f as usize]).collect();
+            set.sort_unstable();
+            set.dedup();
+            set
+        };
+        self.changes.iter().map(set).collect()
+    }
+}
+
+fn log(repo: &Repository, trunk: Option<Oid>) -> Result<Log> {
+    let mut out = Log::default();
     let Some(trunk) = trunk else { return Ok(out) };
-    let index: HashMap<&str, usize> =
-        systems.iter().enumerate().map(|(i, s)| (s.dir.as_str(), i)).collect();
     let boundary = git::shallow_boundary(repo)?;
     let mut walk = repo.revwalk()?;
     walk.push(raw(trunk))?;
     let commits: Vec<Oid> = walk.map(|id| Ok(oid(id?))).collect::<Result<_>>()?;
-    let touched = with_repo(repo.path(), &commits, |repo, id| {
+    let read = with_repo(repo.path(), &commits, |repo, id| {
         let c = repo.find_commit(raw(*id))?;
         let time = c.time().seconds();
         let author = c.author();
         let name = String::from_utf8_lossy(author.name_bytes()).trim().to_string();
         let email = String::from_utf8_lossy(author.email_bytes()).to_lowercase();
+        let mut paths = Vec::new();
         if c.parent_count() > 1 || boundary.contains(id) || is_bot(&name, &email) {
-            return Ok((time, name, Vec::new()));
+            return Ok((time, name, paths));
         }
         let before = c.parents().next().map(|p| p.tree()).transpose()?;
-        let mut systems = BTreeSet::new();
         changed(repo, before.as_ref(), Some(&c.tree()?), &mut String::new(), &mut |path| {
-            systems.extend(owner(&index, path));
+            paths.push(path.to_string());
         })?;
-        Ok((time, name, systems.into_iter().collect()))
+        Ok((time, name, paths))
     })?;
-    for (time, name, systems) in touched {
+    let (mut paths, mut authors) = (HashMap::new(), HashMap::new());
+    let number = |known: &mut HashMap<String, u32>, text: String| {
+        let next = known.len() as u32;
+        *known.entry(text).or_insert(next)
+    };
+    for (time, name, touched) in read {
         out.newest = out.newest.max(time);
-        for i in systems {
-            let past = &mut out.of[i];
-            past.commits += 1;
-            past.times.push(time);
-            *past.authors.entry(name.clone()).or_default() += 1;
-            past.first = Some(past.first.map_or(time, |t| t.min(time)));
-            past.last = Some(past.last.map_or(time, |t| t.max(time)));
+        if touched.is_empty() {
+            continue;
         }
+        let mut files: Vec<u32> = touched.into_iter().map(|p| number(&mut paths, p)).collect();
+        files.sort_unstable();
+        out.changes.push(Change { time, author: number(&mut authors, name), files });
     }
+    let in_order = |known: HashMap<String, u32>| {
+        let mut all: Vec<(String, u32)> = known.into_iter().collect();
+        all.sort_unstable_by_key(|(_, i)| *i);
+        all.into_iter().map(|(text, _)| text).collect()
+    };
+    out.paths = in_order(paths);
+    out.authors = in_order(authors);
     Ok(out)
 }
 

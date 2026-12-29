@@ -125,6 +125,14 @@ pub fn language(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether files in a [`language`] use each other, so that not reading how leaves a gap.
+pub fn has_modules(language: &str) -> bool {
+    !matches!(
+        language,
+        "Jupyter" | "SQL" | "Shell" | "CSS" | "HTML" | "Protobuf" | "GraphQL" | "PowerShell"
+    )
+}
+
 pub fn is_dockerfile(path: &str) -> bool {
     // `DockerfileWorker`, but not a word that goes on in lower case.
     if let Some(rest) = file_name(path).strip_prefix("Dockerfile")
@@ -219,8 +227,13 @@ pub fn is_support_dir(dir: &str) -> bool {
 }
 
 fn is_test_dir(dir: &str) -> bool {
+    let dir = dir.to_ascii_lowercase();
+    // `shop_tests`, next to the package it tests.
+    if dir.ends_with("_tests") || dir.ends_with("-tests") {
+        return true;
+    }
     matches!(
-        dir.to_ascii_lowercase().as_str(),
+        dir.as_str(),
         "test"
             | "tests"
             | "testing"
@@ -231,8 +244,6 @@ fn is_test_dir(dir: &str) -> bool {
             | "__mocks__"
             | "mocks"
             | "spec"
-            | "integration-tests"
-            | "integration_tests"
             | "test_data"
             | "test-data"
     )

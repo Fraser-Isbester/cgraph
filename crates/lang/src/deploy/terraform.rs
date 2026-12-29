@@ -6,6 +6,7 @@
 
 mod parse;
 
+use super::network;
 use super::workload::{Container, Workload};
 use super::yaml::{self, Node};
 use super::{HOLE, is_known, join, show};
@@ -166,6 +167,9 @@ impl<'a> Config<'a> {
                 for mut c in containers {
                     let line = if c.line == 0 { block.line } else { c.line };
                     c.line = line % FILE;
+                    for s in &mut c.said {
+                        s.line = if s.line == 0 { c.line } else { s.line % FILE };
+                    }
                     if c.name.is_empty() {
                         c.name = name.clone();
                     }
@@ -174,7 +178,10 @@ impl<'a> Config<'a> {
                 for (file, containers) in by_file {
                     let path = self.files.get(file).copied().unwrap_or_default().to_string();
                     let kind = kind.to_string();
-                    out.push((path, Workload { kind, name: name.clone(), containers }));
+                    out.push((
+                        path,
+                        Workload { kind, name: name.clone(), containers, ..Default::default() },
+                    ));
                 }
             }
         }
@@ -565,22 +572,24 @@ fn inside(mut node: Node, steps: &[String]) -> Node {
 
 /// Containers in a resource. `image` alone is not enough: virtual machines have one too.
 fn find(node: &Node, listed: bool, out: &mut Vec<Container>) {
-    let mut push = |image: &Node, name: Option<&str>, init: bool| {
+    let mut push = |of: &Node, image: &Node, name: Option<&str>, init: bool| {
         let Some(t) = image.text().filter(|t| !t.is_empty()) else { return };
         out.push(Container {
             name: name.map(show).unwrap_or_default(),
             image: t.to_string(),
             line: image.line(),
             init,
+            said: network::configured(of).0,
+            ..Default::default()
         });
     };
     if listed && let Some(image) = node.get("image") {
-        push(image, node.text_at("name"), false);
+        push(node, image, node.text_at("name"), false);
     }
     for (key, value) in node.entries() {
         match key.as_str() {
             // Lambda, App Runner.
-            "image_uri" | "image_identifier" => push(value, None, false),
+            "image_uri" | "image_identifier" => push(node, value, None, false),
             "container" | "containers" | "init_container" | "container_definitions" => {
                 let init = key == "init_container";
                 // JSON in a text is YAML as well.
@@ -589,7 +598,7 @@ fn find(node: &Node, listed: bool, out: &mut Vec<Container>) {
                 let value = parsed.as_ref().unwrap_or(value);
                 let mut one = |c: &Node, name: Option<&str>| {
                     if let Some(image) = c.get("image") {
-                        push(image, c.text_at("name").or(name), init);
+                        push(c, image, c.text_at("name").or(name), init);
                     }
                 };
                 one(value, None);

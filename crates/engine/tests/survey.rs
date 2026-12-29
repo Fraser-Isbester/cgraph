@@ -2,14 +2,14 @@
 
 mod common;
 
-use cgraph_engine::survey::{Activity, Kind, Survey, System, survey};
+use cgraph_engine::survey::{Activity, Kind, Survey, System, read, sources, survey};
 use cgraph_lang::classify::Class;
 use common::*;
 
 const MAIN: &str = "package main\n\nfunc main() {}\n";
 
 fn look(s: &Scratch) -> Survey {
-    survey(&[s.path().to_path_buf()]).unwrap()
+    survey(&read(&sources(&[s.path().to_path_buf()]).unwrap()).unwrap())
 }
 
 fn system<'a>(s: &'a Survey, dir: &str) -> &'a System {
@@ -85,12 +85,13 @@ fn a_folder_of_clones_is_one_survey() {
         let c = s.commit(&[], &files(&[("go.mod", "module m\n")]), "init");
         s.branch("trunk", c);
     }
-    let v = survey(&[a.path().into(), b.dir.path().into(), a.path().into()]).unwrap();
+    let paths = [a.path().into(), b.dir.path().into(), a.path().into()];
+    let v = survey(&read(&sources(&paths).unwrap()).unwrap());
     // Named once each, however often they are given, and never confused with each other.
     let mut ids: Vec<&str> = v.systems.iter().map(|x| x.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, ["repo:", "repo~2:"]);
-    assert!(survey(&[tempfile::tempdir().unwrap().path().into()]).is_err());
+    assert!(sources(&[tempfile::tempdir().unwrap().path().into()]).is_err());
 }
 
 #[test]

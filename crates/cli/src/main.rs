@@ -5,9 +5,11 @@ mod render;
 use anyhow::{Context, Result, bail};
 use args::{Cli, Command, GraphFormat};
 use cgraph_core::graph::Direction;
+use cgraph_engine::atlas::Atlas;
 use cgraph_engine::index::{self, Options, Report};
 use cgraph_engine::model::Model;
-use cgraph_engine::{git, survey, verify, wiring};
+use cgraph_engine::survey::{self, Ground};
+use cgraph_engine::{git, verify, wiring};
 use cgraph_store::Store;
 use clap::Parser;
 use render::Out;
@@ -129,6 +131,10 @@ fn progress(done: usize, total: usize) {
     let _ = std::io::stderr().flush();
 }
 
+fn ground(paths: &[PathBuf]) -> Result<Ground> {
+    survey::read(&survey::sources(paths)?)
+}
+
 fn run(cli: Cli) -> Result<bool> {
     // For real, as `git -C` does, so that every relative path on the command line agrees.
     if let Some(dir) = &cli.repo {
@@ -163,20 +169,29 @@ fn run(cli: Cli) -> Result<bool> {
 
     if let Command::Systems { paths, all, limit } = cli.command {
         let paths = if paths.is_empty() { vec![here] } else { paths };
-        out.survey(&survey::survey(&paths)?, all, limit)?;
+        out.survey(&survey::survey(&ground(&paths)?), all, limit)?;
         return Ok(true);
     }
 
     if let Command::Wiring { paths, all, why, unresolved } = cli.command {
         let paths = if paths.is_empty() { vec![here] } else { paths };
-        out.wiring(&wiring::wiring(&paths)?, all, why, unresolved)?;
+        out.wiring(&wiring::wiring(&ground(&paths)?), all, why, unresolved)?;
+        return Ok(true);
+    }
+
+    if let Command::Map { paths, inside, all, why } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.map(&Atlas::new(ground(&paths)?).view(inside.as_deref(), all)?, why)?;
         return Ok(true);
     }
 
     let target = Target::resolve(cli.db.as_deref(), &here)?;
     let model = || target.model(cli.frozen);
     match cli.command {
-        Command::Index { .. } | Command::Systems { .. } | Command::Wiring { .. } => {
+        Command::Index { .. }
+        | Command::Systems { .. }
+        | Command::Wiring { .. }
+        | Command::Map { .. } => {
             unreachable!("handled above")
         }
         Command::Hot { view, level, limit, half_life, as_of, filter, all } => {

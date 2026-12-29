@@ -6,6 +6,7 @@
 //! * [`docker`]: what a Dockerfile puts in an image.
 //! * [`image`]: image names, and whether two of them can be the same.
 //! * [`build`]: which file builds which image.
+//! * [`network`]: who a container is told to talk to.
 //! * [`terraform`]: containers in Terraform, through variables and modules.
 //! * [`workload`]: what runs, and from which images.
 //!
@@ -16,6 +17,7 @@ pub mod build;
 pub mod docker;
 pub mod helm;
 pub mod image;
+pub mod network;
 pub mod shell;
 pub mod terraform;
 pub mod workload;
@@ -100,6 +102,8 @@ mod tests {
             let (filled, _) = yaml::remains(&chart.render(&text));
             for doc in plain.iter().chain(&filled) {
                 workload::kubernetes(doc);
+                network::config_maps(doc);
+                network::endpoint(doc);
                 let doc = workload::extended(doc, &|_| plain.first().cloned());
                 workload::compose(&doc, &none);
                 build::compose(&doc, &none);

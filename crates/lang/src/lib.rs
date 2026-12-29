@@ -5,6 +5,7 @@
 //! * [`manifest`]: committed manifests, lockfiles and vendor lists.
 //! * [`classify`]: what each file is for.
 //! * [`mod@unit`]: packages and programs, the pieces a repository is made of.
+//! * [`uses`]: imports and services in more languages, line by line.
 //! * [`deploy`]: images, what builds them and what runs them.
 //! * [`link`]: whole-tree name resolution into a [`cgraph_core::graph::EdgeSet`].
 //!
@@ -18,3 +19,4 @@ pub mod manifest;
 pub mod outline;
 mod stdlib;
 pub mod unit;
+pub mod uses;

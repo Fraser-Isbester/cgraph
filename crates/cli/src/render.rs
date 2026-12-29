@@ -2,6 +2,7 @@
 
 use crate::args::date;
 use anyhow::Result;
+use cgraph_engine::atlas::{BoxKind, Edge, LinkKind, View};
 use cgraph_engine::index::Report;
 use cgraph_engine::model::{DAY, Model};
 use cgraph_engine::survey::{Activity, Kind, Survey, System};
@@ -9,6 +10,7 @@ use cgraph_engine::verify::Check;
 use cgraph_engine::views::*;
 use cgraph_engine::wiring::{Certainty, Link, Outcome, Wiring};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write, stdout};
 
 pub struct Out {
@@ -280,6 +282,105 @@ impl Out {
                 "{} could not be read: {}",
                 plural(w.unreadable.len(), "file"),
                 some.join(", ")
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn map(&self, v: &View, why: bool) -> Result<()> {
+        if self.json {
+            return self.print_json(v);
+        }
+        let mut order: Vec<usize> = (0..v.nodes.len()).collect();
+        order.sort_by_key(|i| (v.nodes[*i].layer, std::cmp::Reverse(v.nodes[*i].lines)));
+        let linked: BTreeSet<usize> = v.edges.iter().flat_map(|e| [e.from, e.to]).collect();
+        let mut rows = Vec::new();
+        for i in order {
+            let n = &v.nodes[i];
+            // They are named where they are used.
+            if matches!(n.kind, BoxKind::External | BoxKind::Unresolved) {
+                continue;
+            }
+            let mut uses: Vec<String> = Vec::new();
+            let mut because = Vec::new();
+            let mut by_end: BTreeMap<usize, Vec<&Edge>> = BTreeMap::new();
+            for e in v.edges.iter().filter(|e| e.from == i && e.kind != LinkKind::Together) {
+                by_end.entry(e.to).or_default().push(e);
+            }
+            for (to, edges) in by_end {
+                let other = &v.nodes[to];
+                let how: Vec<&str> = edges.iter().map(|e| verb(e.kind)).collect();
+                let sure = edges.iter().any(|e| e.certainty == Certainty::Declared);
+                let sure = if sure { "" } else { ", inferred" };
+                let lost = if other.kind == BoxKind::Unresolved { "? " } else { "" };
+                uses.push(format!("{lost}{} ({}{sure})", other.name, how.join(", ")));
+                for e in edges {
+                    let said = e.evidence.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+                    because.push(format!("  {} {}: {said}", verb(e.kind), other.name));
+                }
+            }
+            for e in v.edges.iter().filter(|e| e.kind == LinkKind::Together) {
+                if e.from == i || e.to == i {
+                    let other = &v.nodes[if e.from == i { e.to } else { e.from }];
+                    because.push(format!("  changes with {}: {}", other.name, e.evidence[0]));
+                }
+            }
+            let state = match n.activity {
+                _ if n.new => ("new", GREEN),
+                Activity::Active => ("active", GREEN),
+                Activity::Quiet => ("quiet", ""),
+                Activity::Dormant => ("dormant", DIM),
+                Activity::Unknown => ("?", DIM),
+            };
+            let languages: Vec<&str> = n.languages.iter().take(2).map(|l| l.0.as_str()).collect();
+            let uses = match (uses.is_empty(), linked.contains(&i)) {
+                (true, false) => (String::from("no links found"), DIM),
+                (true, true) => (String::new(), ""),
+                (false, _) => (safe(&uses.join(", ")), ""),
+            };
+            rows.push(vec![
+                (safe(&clip(&n.name, 44)), BOLD),
+                (n.lines.to_string(), ""),
+                (languages.join(", "), ""),
+                (state.0.to_string(), state.1),
+                uses,
+            ]);
+            if why {
+                for b in because {
+                    let empty = || (String::new(), "");
+                    rows.push(vec![empty(), empty(), empty(), empty(), (safe(&b), DIM)]);
+                }
+            }
+        }
+        self.table(
+            &[
+                ("name", Left),
+                ("lines", Right),
+                ("languages", Left),
+                ("state", Left),
+                ("uses", Left),
+            ],
+            &rows,
+        )?;
+        self.line("")?;
+        for (title, list) in [("used by", &v.used_by), ("uses", &v.uses)] {
+            let names: BTreeSet<&str> = list.iter().map(|o| o.name.as_str()).collect();
+            if !names.is_empty() {
+                let some: Vec<String> = names.iter().take(12).map(|n| safe(n)).collect();
+                let more = names.len().saturating_sub(some.len());
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                self.line(&format!("{title}, elsewhere: {}{more}", some.join(", ")))?;
+            }
+        }
+        if v.hidden > 0 {
+            self.line(&format!("{} examples, tests and tools not shown: add --all", v.hidden))?;
+        }
+        if !v.unread.is_empty() {
+            let gaps: Vec<String> =
+                v.unread.iter().take(6).map(|(l, n)| format!("{l} ({n} lines)")).collect();
+            self.line(&format!(
+                "imports are not read in {}, so links may be missing",
+                gaps.join(", ")
             ))?;
         }
         Ok(())
@@ -795,5 +896,14 @@ mod tests {
     fn clipping_counts_characters() {
         assert_eq!(clip("héllo", 5), "héllo");
         assert_eq!(clip("héllo", 3), "…lo");
+    }
+}
+
+fn verb(kind: LinkKind) -> &'static str {
+    match kind {
+        LinkKind::Imports => "imports",
+        LinkKind::Calls => "calls",
+        LinkKind::Reaches => "reaches",
+        LinkKind::Together => "changes with",
     }
 }

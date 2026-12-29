@@ -2,6 +2,7 @@
 
 mod common;
 
+use cgraph_engine::survey::{read, sources};
 use cgraph_engine::wiring::{Certainty, Link, Outcome, Wiring, wiring};
 use common::*;
 
@@ -12,7 +13,7 @@ fn look(tree: &[(&str, &str)]) -> Wiring {
     let s = Scratch::named("shop");
     let c = s.commit(&[], &files(tree), "init");
     s.branch("trunk", c);
-    wiring(&[s.path().to_path_buf()]).unwrap()
+    wiring(&read(&sources(&[s.path().to_path_buf()]).unwrap()).unwrap())
 }
 
 fn runs(image: &str) -> String {

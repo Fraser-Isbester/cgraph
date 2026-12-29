@@ -3,6 +3,7 @@
 use cgraph_core::dag::{Ancestry, Dag, DagError};
 use cgraph_core::graph::{Adjacency, Direction, EdgeKind, EdgeSet, Provenance};
 use cgraph_core::heat::{self, ONE};
+use cgraph_core::layers;
 use cgraph_core::lineage::{Lineage, Move};
 use cgraph_core::partition::{Class, Head, partition};
 use cgraph_core::revert::{Transition, detect};
@@ -285,6 +286,37 @@ proptest! {
             prop_assert_eq!(down.get(&n).copied().unwrap_or(u32::MAX), dist[n as usize]);
             let up = adj.closure(&[n], Direction::Dependents, u32::MAX);
             prop_assert_eq!(down.contains_key(&n), up.contains_key(&root));
+        }
+    }
+
+    #[test]
+    fn a_picture_hides_no_dependency(
+        edges in prop::collection::vec((0u32..9, 0u32..9, 1u32..5), 0..30),
+    ) {
+        let reach = |edges: &[(u32, u32)]| {
+            let mut found: BTreeSet<(u32, u32)> = edges.iter().copied().collect();
+            loop {
+                let more: BTreeSet<_> = found.iter().flat_map(|&(a, b)| {
+                    found.iter().filter(move |e| e.0 == b).map(move |e| (a, e.1))
+                }).filter(|e| !found.contains(e)).collect();
+                if more.is_empty() {
+                    return found;
+                }
+                found.extend(more);
+            }
+        };
+        let got = layers::arrange(9, &edges);
+        let pick = |keep: &dyn Fn(usize) -> bool| -> Vec<(u32, u32)> {
+            (0..edges.len()).filter(|i| keep(*i)).map(|i| (edges[i].0, edges[i].1)).collect()
+        };
+        let down = pick(&|i| !got.against[i]);
+        for &(a, b) in &down {
+            prop_assert!(got.layer[a as usize] < got.layer[b as usize]);
+        }
+        prop_assert_eq!(reach(&pick(&|i| !got.against[i] && !got.implied[i])), reach(&down));
+        for (i, e) in edges.iter().enumerate().filter(|(i, _)| got.against[*i]) {
+            let closes = e.0 == e.1 || reach(&down).contains(&(e.1, e.0));
+            prop_assert!(closes, "{i} had no reason to point up");
         }
     }
 

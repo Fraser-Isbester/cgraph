@@ -3,20 +3,20 @@
 //! Every container gets an answer, and "not found" says why. A link is `Declared` when files
 //! in git state each step, and `Inferred` when some step rests on a name being alike.
 
-use crate::survey::{self, Entry, Kind, System, Tally, Tip};
-use anyhow::Result;
+use crate::survey::{self, Entry, Ground, Kind, System, Tally, Tip};
 use cgraph_lang::classify::{self, Class, file_name, parent};
 use cgraph_lang::deploy::build::{self, Build};
 use cgraph_lang::deploy::docker::{self, Dockerfile, TargetKind};
 use cgraph_lang::deploy::helm::Chart;
 use cgraph_lang::deploy::image::{Match, Name, same_tag};
+use cgraph_lang::deploy::network::{self, ConfigMap, Endpoint, Said, addresses};
 use cgraph_lang::deploy::shell::{Dialect, Vars, assignments};
 use cgraph_lang::deploy::terraform::Config;
-use cgraph_lang::deploy::workload::{self, Workload};
+use cgraph_lang::deploy::workload::{self, Container, Workload};
 use cgraph_lang::deploy::{is_known, join, show, yaml};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,15 +59,40 @@ pub struct Link {
     pub outcome: Outcome,
 }
 
+/// The other end of a [`Talk`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Peer {
+    System(String),
+    /// Somebody else's software that runs beside ours, by image.
+    Image(String),
+    /// A store or broker known by the scheme of its address only.
+    Store(String),
+    /// A workload that is ours by the look of it, and whose code was not found.
+    Unresolved(String),
+}
+
+/// One system is configured with the address of something else.
+#[derive(Clone, Debug, Serialize)]
+pub struct Talk {
+    pub from: String,
+    pub to: Peer,
+    pub certainty: Certainty,
+    /// The variable, and the host in it. Never the value: it may hold a password.
+    pub said: String,
+    pub at: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Wiring {
     pub links: Vec<Link>,
+    pub talks: Vec<Talk>,
     /// Files that define workloads and could not be read.
     pub unreadable: Vec<String>,
 }
 
-pub fn wiring(paths: &[PathBuf]) -> Result<Wiring> {
-    let (_, tips) = survey::open_all(paths)?;
+pub fn wiring(ground: &Ground) -> Wiring {
+    let tips = &ground.tips;
     let repos: Vec<Repo> = tips.iter().map(Repo::read).collect();
     let owners = owners(&repos);
     let containers = repos.iter().flat_map(|r| &r.workloads).flat_map(|(_, w)| &w.containers);
@@ -76,14 +101,17 @@ pub fn wiring(paths: &[PathBuf]) -> Result<Wiring> {
         .filter(|n| n.open || is_ours(n, &owners))
         .map(|n| n.last().to_string())
         .collect();
-    let mut links: BTreeMap<(usize, String, String, String, String), Link> = BTreeMap::new();
+    let mut links: BTreeMap<Key, Link> = BTreeMap::new();
+    let mut runs: Vec<Vec<Key>> = Vec::new();
     for (r, repo) in repos.iter().enumerate() {
         for (path, w) in &repo.workloads {
+            runs.push(Vec::new());
             for c in &w.containers {
                 let known = Name::parse(&c.image).is_some() || c.image.starts_with("ko://");
                 let image =
                     if known { show(&c.image) } else { repo.written(path, c.line, &c.image) };
                 let key = (r, w.kind.clone(), w.name.clone(), c.name.clone(), untagged(&image));
+                runs.last_mut().expect("just added").push(key.clone());
                 let at = format!("{path}:{}", c.line);
                 let support = classify::is_support_dir(parent(path));
                 if let Some(link) = links.get_mut(&key) {
@@ -110,7 +138,176 @@ pub fn wiring(paths: &[PathBuf]) -> Result<Wiring> {
         }
     }
     let unreadable = repos.iter().flat_map(|r| r.unreadable.clone()).collect();
-    Ok(Wiring { links: links.into_values().collect(), unreadable })
+    let talks = talks(&repos, &runs, &links);
+    Wiring { links: links.into_values().collect(), talks, unreadable }
+}
+
+type Key = (usize, String, String, String, String);
+
+/// Who is configured to reach whom, by the names that the same repository gives to what it
+/// runs.
+fn talks(repos: &[Repo], runs: &[Vec<Key>], links: &BTreeMap<Key, Link>) -> Vec<Talk> {
+    let mut out: BTreeMap<(String, Peer), Talk> = BTreeMap::new();
+    let mut variables: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for repo in repos {
+        for e in repo.tip.entries.iter().filter(|e| !e.variables.is_empty()) {
+            if let Some(i) = repo.owner(parent(&e.path)) {
+                let of = variables.entry(&repo.systems[i].id).or_default();
+                of.extend(e.variables.iter().map(String::as_str));
+            }
+        }
+    }
+    let mut runs = runs.iter();
+    for repo in repos {
+        let runs: Vec<&Vec<Key>> = runs.by_ref().take(repo.workloads.len()).collect();
+        let hosts = repo.hosts();
+        // Examples and tests put things together that have nothing to do with each other.
+        let real = |(path, _): &(&String, _)| !classify::is_support_dir(parent(path));
+        let workloads = repo.workloads.iter().map(|(p, w)| (p, w));
+        for ((path, w), keys) in workloads.zip(&runs).filter(|(w, _)| real(w)) {
+            for (c, key) in w.containers.iter().zip(*keys) {
+                let Outcome::Code { systems: from, certainty } = &links[key].outcome else {
+                    continue;
+                };
+                let single = from.len() == 1;
+                let mut reach = |to: Vec<(Peer, Certainty)>, said: String, at: String| {
+                    for (to, sure) in to {
+                        for from in from {
+                            if matches!(&to, Peer::System(s) if s == from) {
+                                continue;
+                            }
+                            // Of several programs in one image, any may be the one.
+                            let alone = if single { sure } else { Certainty::Inferred };
+                            let certainty = alone.min(*certainty);
+                            let new = Talk {
+                                from: from.clone(),
+                                to: to.clone(),
+                                certainty,
+                                said: said.clone(),
+                                at: at.clone(),
+                            };
+                            let old = out.entry((from.clone(), to.clone())).or_insert(new);
+                            old.certainty = old.certainty.max(certainty);
+                        }
+                    }
+                };
+                let compose = w.kind.ends_with("(compose)");
+                for (said, file, shared) in repo.said(path, c) {
+                    // One config map often serves many programs, each of which reads some of it.
+                    let is_variable = said.key.contains('_') && !said.key.contains('.');
+                    let read = |f: &String| {
+                        variables.get(f.as_str()).is_some_and(|v| v.contains(said.key.as_str()))
+                    };
+                    if shared && is_variable && !from.iter().any(read) {
+                        continue;
+                    }
+                    let most = if shared && !is_variable {
+                        Certainty::Inferred
+                    } else {
+                        Certainty::Declared
+                    };
+                    for a in addresses(&said) {
+                        let name = a.service();
+                        let found = name.map(|n| hosts.find(n, path, compose)).unwrap_or_default();
+                        let mut to = peers(&found, &runs, links);
+                        if to.is_empty()
+                            && let Some(store) = a.store()
+                        {
+                            to.push((Peer::Store(store.into()), Certainty::Declared));
+                        }
+                        to.iter_mut().for_each(|t| t.1 = t.1.min(most));
+                        let key = if said.key.is_empty() { "argument" } else { &said.key };
+                        let text = format!("{key} → {}", show(&a.host));
+                        reach(to, text, format!("{file}:{}", said.line));
+                    }
+                }
+                for (name, line) in &c.needs {
+                    let to = peers(&hosts.find(name, path, compose), &runs, links);
+                    reach(to, format!("depends_on {name}"), format!("{path}:{line}"));
+                }
+            }
+        }
+    }
+    out.into_values().collect()
+}
+
+/// What the containers of some workloads are. Nothing, when they do not agree: the name is
+/// used for different things and does not say which is meant.
+fn peers(
+    found: &[usize],
+    runs: &[&Vec<Key>],
+    links: &BTreeMap<Key, Link>,
+) -> Vec<(Peer, Certainty)> {
+    let mut sets: Vec<BTreeMap<Peer, Certainty>> = Vec::new();
+    for w in found {
+        let mut set = BTreeMap::new();
+        for link in runs[*w].iter().map(|k| &links[k]).filter(|l| !l.init) {
+            let image = |i: &str| {
+                let name = Name::parse(i).map_or(i.to_string(), |n| n.last().to_string());
+                Peer::Image(name)
+            };
+            let sure = Certainty::Declared;
+            match &link.outcome {
+                Outcome::Code { systems, certainty } => {
+                    set.extend(systems.iter().map(|s| (Peer::System(s.clone()), *certainty)));
+                }
+                Outcome::External => drop(set.insert(image(&link.image), sure)),
+                Outcome::Wraps { base } => drop(set.insert(image(base), sure)),
+                Outcome::Unresolved { .. } => {
+                    set.insert(Peer::Unresolved(link.workload.clone()), sure);
+                }
+            }
+        }
+        // Sidecars are not who a request is for.
+        if set.keys().any(|p| matches!(p, Peer::System(_))) {
+            set.retain(|p, _| matches!(p, Peer::System(_)));
+        }
+        // And of several, the one that the workload is named after.
+        let named = |p: &Peer| {
+            let workload = runs[*w].first().map(|k| links[k].workload.as_str()).unwrap_or_default();
+            matches!(p, Peer::Image(i) if workload.contains(i.as_str()) || i.contains(workload))
+        };
+        if set.len() > 1 && set.keys().any(named) {
+            set.retain(|p, _| named(p));
+        }
+        if !set.is_empty() && !sets.iter().any(|s| s.keys().eq(set.keys())) {
+            sets.push(set);
+        }
+    }
+    match sets.as_slice() {
+        [one] => one.iter().map(|(p, c)| (p.clone(), *c)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Names in a repository that lead to workloads, with the file that gives them.
+struct Hosts<'a> {
+    compose: HashMap<&'a str, Vec<(&'a str, usize)>>,
+    cluster: HashMap<&'a str, Vec<(&'a str, Vec<usize>)>>,
+}
+
+impl Hosts<'_> {
+    /// Workloads that `name` means in the file `from`: those defined nearest to it.
+    fn find(&self, name: &str, from: &str, compose: bool) -> Vec<usize> {
+        if compose {
+            let found = self.compose.get(name).map_or(&[][..], Vec::as_slice);
+            let exact = found.iter().filter(|(p, _)| *p == from);
+            let exact: Vec<usize> = exact.map(|(_, w)| *w).collect();
+            if !exact.is_empty() {
+                return exact;
+            }
+            // Compose files in one directory are often layered.
+            let beside = found.iter().filter(|(p, _)| parent(p) == parent(from));
+            return beside.map(|(_, w)| *w).collect();
+        }
+        let shared = |p: &str| {
+            parent(p).split('/').zip(parent(from).split('/')).take_while(|(a, b)| a == b).count()
+        };
+        let found = self.cluster.get(name).map_or(&[][..], Vec::as_slice);
+        let nearest = found.iter().map(|(p, _)| shared(p)).max();
+        let near = found.iter().filter(|(p, _)| Some(shared(p)) == nearest);
+        near.flat_map(|(_, w)| w.iter().copied()).collect()
+    }
 }
 
 fn untagged(image: &str) -> String {
@@ -157,6 +354,8 @@ struct Repo<'a> {
     stated: Vec<Stated>,
     workloads: Vec<(String, Workload)>,
     renames: Vec<(String, String)>,
+    endpoints: Vec<(String, Endpoint)>,
+    config_maps: Vec<(String, ConfigMap)>,
     /// Go module path to its directory.
     modules: Vec<(String, String)>,
     unreadable: Vec<String>,
@@ -187,6 +386,8 @@ impl<'a> Repo<'a> {
             stated: Vec::new(),
             workloads: Vec::new(),
             renames: Vec::new(),
+            endpoints: Vec::new(),
+            config_maps: Vec::new(),
             modules: Vec::new(),
             unreadable: Vec::new(),
         };
@@ -201,6 +402,58 @@ impl<'a> Repo<'a> {
         repo.read_workflows();
         repo.read_terraform();
         repo
+    }
+
+    fn hosts(&self) -> Hosts<'_> {
+        let mut hosts = Hosts { compose: HashMap::new(), cluster: HashMap::new() };
+        for (i, (path, w)) in self.workloads.iter().enumerate() {
+            for name in &w.hosts {
+                if w.kind.ends_with("(compose)") {
+                    hosts.compose.entry(name).or_default().push((path, i));
+                } else {
+                    hosts.cluster.entry(name).or_default().push((path, vec![i]));
+                }
+            }
+        }
+        for (path, e) in &self.endpoints {
+            let picked = self.workloads.iter().enumerate();
+            let picked: Vec<(usize, &str)> = picked
+                .filter(|(_, (_, w))| network::selects(&e.selector, &w.labels))
+                .map(|(i, (p, _))| (i, p.as_str()))
+                .collect();
+            // The same objects may be written out once per environment.
+            let shared =
+                |p: &str| p.split('/').zip(path.split('/')).take_while(|(a, b)| a == b).count();
+            let nearest = picked.iter().map(|(_, p)| shared(p)).max();
+            let near = picked.iter().filter(|(_, p)| Some(shared(p)) == nearest);
+            let near = near.map(|(i, _)| *i).collect();
+            hosts.cluster.entry(&e.name).or_default().push((path, near));
+        }
+        hosts
+    }
+
+    /// All text that configures a container, with the file it is in, and whether it came along
+    /// with everything else in a config map.
+    fn said<'b>(&'b self, path: &'b str, c: &'b Container) -> Vec<(Cow<'b, Said>, &'b str, bool)> {
+        let mut out: Vec<(Cow<Said>, &str, bool)> =
+            c.said.iter().map(|s| (Cow::Borrowed(s), path, false)).collect();
+        for r in &c.config {
+            let shared =
+                |p: &str| p.split('/').zip(path.split('/')).take_while(|(a, b)| a == b).count();
+            let maps = self.config_maps.iter().filter(|(_, m)| m.name == r.map);
+            let Some((file, map)) = maps.max_by_key(|(p, _)| shared(p)) else { continue };
+            for s in &map.data {
+                match &r.one {
+                    None => out.push((Cow::Borrowed(s), file, true)),
+                    Some((entry, key)) if *entry == s.key => {
+                        let said = Said { key: key.clone(), ..s.clone() };
+                        out.push((Cow::Owned(said), file, false));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        out
     }
 
     fn read_images(&mut self) {
@@ -284,6 +537,17 @@ impl<'a> Repo<'a> {
         for doc in &docs {
             let found = workload::kubernetes(doc);
             self.workloads.extend(found.into_iter().map(|w| (path.to_string(), w)));
+            let entries: Vec<&yaml::Node> = match doc.text_at("kind") {
+                Some("List") => {
+                    doc.get("items").map_or(&[][..], yaml::Node::items).iter().collect()
+                }
+                _ => vec![doc],
+            };
+            for doc in entries {
+                self.endpoints.extend(network::endpoint(doc).map(|e| (path.to_string(), e)));
+                let maps = network::config_maps(doc);
+                self.config_maps.extend(maps.into_iter().map(|m| (path.to_string(), m)));
+            }
             if file_name(path).starts_with("kustomization.y") {
                 self.renames.extend(workload::renames(doc));
             }

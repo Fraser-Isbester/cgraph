@@ -1,18 +1,23 @@
 //! What runs: Kubernetes objects with containers, and Compose services.
 
+use super::network::{self, ConfigRef, Said};
 use super::shell::{Dialect, Vars, expand};
 use super::yaml::Node;
 use super::{is_known, show};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Workload {
     /// `Deployment`, `CronJob`, or `Service (compose)`.
     pub kind: String,
     pub name: String,
     pub containers: Vec<Container>,
+    /// What a `Service` selects it by.
+    pub labels: Vec<(String, String)>,
+    /// Names it can be reached by without one.
+    pub hosts: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Container {
     pub name: String,
     /// As written, with holes where git does not say.
@@ -20,6 +25,10 @@ pub struct Container {
     pub line: usize,
     /// Runs before the others and ends.
     pub init: bool,
+    pub said: Vec<Said>,
+    pub config: Vec<ConfigRef>,
+    /// Compose services that have to be up first, with the line that says so.
+    pub needs: Vec<(String, usize)>,
 }
 
 /// Any object that lists containers is a workload, whatever its kind: operators define their
@@ -41,8 +50,20 @@ pub fn kubernetes(doc: &Node) -> Vec<Workload> {
     if containers.is_empty() {
         return Vec::new();
     }
-    let name = doc.text_at("metadata.name").or(doc.text_at("metadata.generateName"));
-    vec![Workload { kind: kind.to_string(), name: show(name.unwrap_or("?")), containers }]
+    let mut mounted = Vec::new();
+    network::mounted(doc, &mut mounted);
+    for c in containers.iter_mut().filter(|c| !c.init) {
+        c.config.extend(mounted.iter().cloned());
+    }
+    let mut labels = Vec::new();
+    network::labels(doc, &mut labels);
+    let own = doc.text_at("metadata.name");
+    let name = own.or(doc.text_at("metadata.generateName"));
+    // Knative gives each of its services an address.
+    let addressed = doc.text_at("apiVersion").is_some_and(|v| v.starts_with("serving.knative"));
+    let hosts = own.filter(|_| addressed).map(str::to_string).into_iter().collect();
+    let name = show(name.unwrap_or("?"));
+    vec![Workload { kind: kind.to_string(), name, containers, labels, hosts }]
 }
 
 fn find(node: &Node, out: &mut Vec<Container>) {
@@ -55,7 +76,11 @@ fn find(node: &Node, out: &mut Vec<Container>) {
                 else {
                     continue;
                 };
+                let (said, config) = network::configured(c);
                 out.push(Container {
+                    said,
+                    config,
+                    needs: Vec::new(),
                     name: show(c.text_at("name").unwrap_or("?")),
                     image: image.text().unwrap_or_default().to_string(),
                     line: image.line(),
@@ -85,11 +110,23 @@ pub fn compose(doc: &Node, vars: &Vars) -> Vec<Workload> {
                 None => return None,
             };
             let line = s.get("image").or(s.get("build")).map_or(s.line(), Node::line);
-            let container = Container { name: name.clone(), image, line, init: false };
+            let said = network::compose(s, &|t| expand(t, vars, Dialect::Shell));
+            let container = Container {
+                name: name.clone(),
+                image,
+                line,
+                init: false,
+                said,
+                config: Vec::new(),
+                needs: network::depends_on(s),
+            };
+            let other = ["container_name", "hostname"].iter().filter_map(|k| s.text_at(k));
             Some(Workload {
                 kind: "Service (compose)".into(),
                 name: name.clone(),
                 containers: vec![container],
+                labels: Vec::new(),
+                hosts: std::iter::once(name.as_str()).chain(other).map(str::to_string).collect(),
             })
         })
         .collect()

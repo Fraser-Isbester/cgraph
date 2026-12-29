@@ -143,6 +143,23 @@ pub enum Command {
         #[arg(long)]
         unresolved: bool,
     },
+    /// Show how systems fit together: who uses whom, and how that is known
+    ///
+    /// Reads imports, gRPC contracts, the addresses that services are configured with, and commits
+    /// that changed several systems. New, and its JSON may still change.
+    Map {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+        /// Look inside one place, written `repository:directory`
+        #[arg(long = "in", value_name = "PLACE")]
+        inside: Option<String>,
+        /// Include examples, tests and tools
+        #[arg(long)]
+        all: bool,
+        /// Show what each link rests on
+        #[arg(long)]
+        why: bool,
+    },
     /// Check the index: its invariants, and that a rebuild gives the same result
     Verify {
         /// Skip the rebuild
