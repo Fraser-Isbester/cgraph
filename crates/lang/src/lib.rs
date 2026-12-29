@@ -4,12 +4,14 @@
 //! * [`highlight`]: what to colour how when showing a file.
 //! * [`manifest`]: committed manifests, lockfiles and vendor lists.
 //! * [`classify`]: what each file is for.
-//! * [`unit`]: packages and programs, the pieces a repository is made of.
+//! * [`mod@unit`]: packages and programs, the pieces a repository is made of.
+//! * [`deploy`]: images, what builds them and what runs them.
 //! * [`link`]: whole-tree name resolution into a [`cgraph_core::graph::EdgeSet`].
 //!
 //! All of it is a pure function of bytes already read from git.
 
 pub mod classify;
+pub mod deploy;
 pub mod highlight;
 pub mod link;
 pub mod manifest;
