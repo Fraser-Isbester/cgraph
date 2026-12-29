@@ -449,14 +449,14 @@ pub fn compose(doc: &Node, vars: &Vars) -> Vec<Build> {
     for (name, service) in doc.get("services").map_or(&[][..], Node::entries) {
         let Some(build) = service.get("build") else { continue };
         let context = build.text().or(build.text_at("context")).unwrap_or(".");
-        let image = service.text_at("image").map(&expand);
+        let image = service.text_at("image").map(expand);
         out.push(Build {
             names: vec![image.unwrap_or_else(|| name.clone())],
-            dockerfile: build.text_at("dockerfile").map(&expand),
+            dockerfile: build.text_at("dockerfile").map(expand),
             context: Some(expand(context)),
             in_context: true,
             args: vars_of(build.get("args"), &expand),
-            stage: build.text_at("target").map(&expand),
+            stage: build.text_at("target").map(expand),
             packed: false,
             local: true,
             line: build.line(),

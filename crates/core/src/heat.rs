@@ -91,7 +91,7 @@ impl Heat {
 /// Under a constant event rate `r`, heat with half-life `h` settles at `r * h / ln 2`, so
 /// `4 * heat(h) / heat(4h)` is 1 whatever the rate is.
 pub fn momentum(short: u64, long: u64) -> Option<f64> {
-    (long > 0).then(|| 4.0 * short as f64 / long as f64)
+    (long > 0).then_some(4.0 * short as f64 / long as f64)
 }
 
 #[cfg(test)]

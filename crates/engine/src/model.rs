@@ -280,7 +280,7 @@ fn build_repo(
     let commit_times: Vec<i64> = commits.iter().map(|c| c.commit_time).collect();
     let author_times: Vec<i64> = commits.iter().map(|c| c.author_time).collect();
     let patches: Vec<Option<u128>> = commits.iter().map(|c| c.patch).collect();
-    let trunk = repo.trunk.as_ref().map(&find).transpose()?;
+    let trunk = repo.trunk.as_ref().map(find).transpose()?;
     let heads: Vec<partition::Head> = repo
         .heads
         .iter()
