@@ -11,6 +11,7 @@ use cgraph_lang::deploy::docker::{self, Dockerfile, TargetKind};
 use cgraph_lang::deploy::helm::Chart;
 use cgraph_lang::deploy::image::{Match, Name, same_tag};
 use cgraph_lang::deploy::shell::{Dialect, Vars, assignments};
+use cgraph_lang::deploy::terraform::Config;
 use cgraph_lang::deploy::workload::{self, Workload};
 use cgraph_lang::deploy::{is_known, join, show, yaml};
 use serde::Serialize;
@@ -69,11 +70,19 @@ pub fn wiring(paths: &[PathBuf]) -> Result<Wiring> {
     let (_, tips) = survey::open_all(paths)?;
     let repos: Vec<Repo> = tips.iter().map(Repo::read).collect();
     let owners = owners(&repos);
+    let containers = repos.iter().flat_map(|r| &r.workloads).flat_map(|(_, w)| &w.containers);
+    let all: BTreeSet<String> = containers
+        .filter_map(|c| Name::parse(&c.image))
+        .filter(|n| n.open || is_ours(n, &owners))
+        .map(|n| n.last().to_string())
+        .collect();
     let mut links: BTreeMap<(usize, String, String, String, String), Link> = BTreeMap::new();
     for (r, repo) in repos.iter().enumerate() {
         for (path, w) in &repo.workloads {
             for c in &w.containers {
-                let image = show(&c.image);
+                let known = Name::parse(&c.image).is_some() || c.image.starts_with("ko://");
+                let image =
+                    if known { show(&c.image) } else { repo.written(path, c.line, &c.image) };
                 let key = (r, w.kind.clone(), w.name.clone(), c.name.clone(), untagged(&image));
                 let at = format!("{path}:{}", c.line);
                 let support = classify::is_support_dir(parent(path));
@@ -82,7 +91,7 @@ pub fn wiring(paths: &[PathBuf]) -> Result<Wiring> {
                     link.defined.push(at);
                     continue;
                 }
-                let found = resolve(&repos, r, path, &c.image, &owners);
+                let found = resolve(&repos, r, path, &c.image, &owners, &all);
                 let link = Link {
                     repo: repo.tip.facts.name.clone(),
                     kind: if is_known(&w.kind) { w.kind.clone() } else { "?".into() },
@@ -190,6 +199,7 @@ impl<'a> Repo<'a> {
             }
         }
         repo.read_workflows();
+        repo.read_terraform();
         repo
     }
 
@@ -248,9 +258,9 @@ impl<'a> Repo<'a> {
             }
             return;
         }
+        // Templates also load files from elsewhere in the chart.
         let chart = charts.iter().find(|(d, _)| {
-            path.strip_prefix(*d)
-                .is_some_and(|rest| rest.trim_start_matches('/').starts_with("templates/"))
+            d.is_empty() || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/'))
         });
         let in_templates = |d: &str| {
             path.strip_prefix(d)
@@ -288,6 +298,20 @@ impl<'a> Repo<'a> {
         let at = join(dir, ".env").unwrap_or_default();
         let env = self.tip.entries.iter().find(|e| e.path == at).and_then(|e| e.text.as_deref());
         assignments(env.unwrap_or_default(), Dialect::Shell)
+    }
+
+    fn read_terraform(&mut self) {
+        let tip = self.tip;
+        let texts: HashMap<&str, &str> = tip
+            .entries
+            .iter()
+            .filter_map(|e| Some((e.path.as_str(), e.text.as_deref()?)))
+            .collect();
+        let read = |path: &str| texts.get(path).copied();
+        // Every other root is on its own, and in file order the answer is always the same.
+        let files = tip.entries.iter().filter_map(|e| Some((e.path.as_str(), e.text.as_deref()?)));
+        let files = files.filter(|(p, _)| p.ends_with(".tf") || p.ends_with(".tfvars"));
+        self.workloads.extend(Config::new(files, &read).workloads());
     }
 
     /// Workflows call each other, so inputs have to be carried along.
@@ -374,13 +398,13 @@ impl<'a> Repo<'a> {
         if b.in_context || file_name(path) == "Makefile" {
             bases = vec![dir];
         } else if !dir.starts_with(".github") {
-            let mut at = dir;
-            bases.clear();
+            // Next to the script, or else from the root, or else in between.
+            bases = vec![dir, ""];
+            let mut at = parent(dir);
             while !at.is_empty() {
                 bases.push(at);
                 at = parent(at);
             }
-            bases.push("");
         }
         let context = b.context.as_deref().filter(|c| is_known(c)).unwrap_or(".");
         // A pipeline may check the repository out into a directory of its own.
@@ -407,6 +431,23 @@ impl<'a> Repo<'a> {
             }
         }
         (None, String::new())
+    }
+
+    /// An image without a name, as its file puts it: `${API_IMAGE}` says more than a hole.
+    fn written(&self, path: &str, line: usize, image: &str) -> String {
+        let entry = self.tip.entries.iter().find(|e| e.path == path);
+        let text = entry.and_then(|e| e.text.as_ref()?.lines().nth(line.checked_sub(1)?));
+        let value = text.and_then(|t| {
+            let t = t.trim().trim_start_matches("- ").trim_start_matches('"');
+            let (key, value) = t.split_once([':', '='])?;
+            key.contains("image").then(|| value.trim().trim_matches(['"', '\'', ',']).to_string())
+        });
+        // `${IMAGE:?set it first}` is for Compose to say.
+        let value = value.map(|v| match v.split_once(":?") {
+            Some((name, _)) if name.starts_with("${") => format!("{name}}}"),
+            _ => v,
+        });
+        value.filter(|v| !v.is_empty()).unwrap_or_else(|| show(image))
     }
 
     fn system_at(&self, dir: &str) -> Option<usize> {
@@ -760,6 +801,10 @@ fn owners(repos: &[Repo]) -> HashSet<String> {
     out
 }
 
+fn is_ours(name: &Name, owners: &HashSet<String>) -> bool {
+    name.namespace().iter().any(|p| owners.contains(p))
+}
+
 struct Found {
     outcome: Outcome,
     dockerfile: Option<String>,
@@ -785,12 +830,13 @@ fn resolve(
     path: &str,
     image: &str,
     owners: &HashSet<String>,
+    all: &BTreeSet<String>,
 ) -> Found {
     if let Some(import) = image.strip_prefix("ko://") {
         return ko(repos, import);
     }
     let Some(name) = Name::parse(image) else {
-        return unresolved(format!("{:?} is not a name git determines", show(image)), Vec::new());
+        return unresolved("its name is not in git".into(), Vec::new());
     };
     let mut names = vec![name.clone()];
     for (from, to) in &repos[home].renames {
@@ -801,6 +847,14 @@ fn resolve(
             names.push(to);
         }
     }
+
+    let could_be_ours = |n: &Name| {
+        let theirs = |r: &Repo| {
+            let repo = r.tip.facts.name.to_lowercase();
+            n.namespace().iter().any(|p| p.contains(&repo))
+        };
+        n.is_bare() || n.open || is_ours(n, owners) || repos.iter().any(theirs)
+    };
 
     // What files say. The workload's own repository goes first, and exact names.
     let mut order: Vec<usize> = (0..repos.len()).collect();
@@ -816,6 +870,8 @@ fn resolve(
                 .filter(|s| names.iter().any(|n| n.matches(&s.name) == Some(wanted)))
                 // `web` in a Compose file is what that file builds, not `shop/web`.
                 .filter(|s| !s.local || names.contains(&s.name))
+                // `controller` built here is not `gcr.io/knative/controller`.
+                .filter(|s| !s.name.is_bare() || names.iter().any(&could_be_ours))
                 .collect();
             let here =
                 |s: &&Stated| r == home && s.at.rsplit_once(':').is_some_and(|a| a.0 == path);
@@ -870,7 +926,7 @@ fn resolve(
     }
 
     // What names suggest, for images that could be ours at all.
-    let ours = names.iter().any(|n| n.namespace().iter().any(|p| owners.contains(p)));
+    let ours = names.iter().any(|n| is_ours(n, owners));
     // One bare word is Docker Hub's own image: `redis`, not something of ours called redis.
     if ours || names.iter().any(|n| n.open) {
         let wanted: BTreeSet<String> = names
@@ -894,7 +950,7 @@ fn resolve(
                     options: None,
                 })
                 .collect();
-            let found = if found.is_empty() { alike(&repos[r], r, &names, ours) } else { found };
+            let found = if found.is_empty() { alike(&repos[r], r, &names, all) } else { found };
             if !found.is_empty() {
                 let step =
                     format!("{} has a name like {name}", repos[r].images[found[0].image].path);
@@ -936,28 +992,42 @@ fn partial(repo: &Repo, found: &[Candidate], name: &Name) -> Option<String> {
         .then(|| format!("only stage {stage} of {path} is seen being built, and the rest differs"))
 }
 
-/// `kfp-persistence-agent` for `Dockerfile.persistenceagent`: a prefix that a project puts on
-/// everything it publishes. Only for images that are ours, and only when one file fits.
-fn alike<'r>(repo: &'r Repo, r: usize, names: &[Name], ours: bool) -> Vec<Candidate<'r>> {
-    const MIN: usize = 6;
+/// `kfp-persistence-agent` for `persistenceagent/Dockerfile`: a prefix that a project puts on
+/// everything it publishes. One such name could be a coincidence, so some other image has to
+/// have the same prefix and lead to another Dockerfile.
+fn alike<'r>(
+    repo: &'r Repo,
+    r: usize,
+    names: &[Name],
+    all: &BTreeSet<String>,
+) -> Vec<Candidate<'r>> {
     let whole = plain(&repo.tip.facts.name);
-    let fits = |d: &Image| {
-        names.iter().any(|n| {
-            n.last().split_once('-').is_some_and(|(_, rest)| {
-                let rest = plain(rest);
-                // `clickhouse-shop` is a clickhouse for shop, not shop.
-                rest.len() >= MIN && rest != whole && d.aliases.contains(&rest)
-            })
-        })
+    let only = |rest: &str| {
+        let rest = plain(rest);
+        let fits =
+            |d: &Image| !classify::is_support_dir(parent(&d.path)) && d.aliases.contains(&rest);
+        // `clickhouse-shop` is a clickhouse for shop, not shop.
+        let mut found = repo
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| rest != whole && fits(d))
+            .map(|(i, _)| i);
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
     };
-    let found: Vec<Candidate> = repo
-        .images
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| ours && !classify::is_support_dir(parent(&d.path)) && fits(d))
-        .map(|(i, d)| Candidate { repo: r, image: i, context: parent(&d.path), options: None })
-        .collect();
-    if found.len() == 1 { found } else { Vec::new() }
+    for name in names {
+        for (at, _) in name.last().match_indices('-') {
+            let (prefix, rest) = name.last().split_at(at + 1);
+            let Some(image) = only(rest) else { continue };
+            let siblings = all.iter().filter_map(|n| only(n.strip_prefix(prefix)?));
+            if siblings.into_iter().any(|other| other != image) {
+                let context = parent(&repo.images[image].path);
+                return vec![Candidate { repo: r, image, context, options: None }];
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn ko(repos: &[Repo], import: &str) -> Found {

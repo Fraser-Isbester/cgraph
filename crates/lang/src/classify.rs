@@ -126,6 +126,13 @@ pub fn language(path: &str) -> Option<&'static str> {
 }
 
 pub fn is_dockerfile(path: &str) -> bool {
+    // `DockerfileWorker`, but not a word that goes on in lower case.
+    if let Some(rest) = file_name(path).strip_prefix("Dockerfile")
+        && rest.starts_with(|c: char| c.is_ascii_uppercase())
+        && !rest.contains('.')
+    {
+        return true;
+    }
     let name = file_name(path).to_ascii_lowercase();
     let stem = ["dockerfile", "containerfile"];
     stem.iter().any(|s| {

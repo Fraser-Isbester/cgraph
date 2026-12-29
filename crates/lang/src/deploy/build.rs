@@ -80,6 +80,7 @@ fn command(words: &[String], line: usize) -> Option<Build> {
         return None;
     }
     let mut args = words[at + verb + 2..].iter();
+    let mut hidden = false;
     while let Some(arg) = args.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with('-') => (f, Some(v.to_string())),
@@ -102,10 +103,14 @@ fn command(words: &[String], line: usize) -> Option<Build> {
             }
             ">" | ">>" | "2>" | "<" => drop(args.next()),
             f if f.starts_with('-') => {}
-            // A variable full of flags, or a redirection.
-            f if f.chars().all(|c| c == HOLE) || f.starts_with(['>', '<', '2']) => {}
+            // A variable full of flags, which may name the Dockerfile.
+            f if f.chars().all(|c| c == HOLE) => hidden = true,
+            f if f.starts_with(['>', '<', '2']) => {}
             _ => build.context = Some(arg.clone()),
         }
+    }
+    if hidden && build.dockerfile.is_none() {
+        build.dockerfile = Some(HOLE.to_string());
     }
     let empty = build.names.is_empty() && build.dockerfile.is_none() && build.context.is_none();
     (!empty).then_some(build)

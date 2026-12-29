@@ -439,7 +439,10 @@ fn targets(command: &[String], line: usize) -> Vec<Target> {
                 Some(name) if known(&name) => {
                     vec![target(TargetKind::Named(base_name(name).to_string()), None)]
                 }
-                _ => vec![],
+                // `--bin $BIN` is something else than no name at all.
+                Some(_) => vec![],
+                None if args[0] == "build" => vec![target(TargetKind::Project(".".into()), None)],
+                None => vec![],
             }
         }
         ("make" | "just" | "task", _) => args

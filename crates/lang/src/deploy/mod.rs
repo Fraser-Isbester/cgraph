@@ -6,6 +6,7 @@
 //! * [`docker`]: what a Dockerfile puts in an image.
 //! * [`image`]: image names, and whether two of them can be the same.
 //! * [`build`]: which file builds which image.
+//! * [`terraform`]: containers in Terraform, through variables and modules.
 //! * [`workload`]: what runs, and from which images.
 //!
 //! None of these run anything or evaluate a template fully. Text that depends on something
@@ -16,6 +17,7 @@ pub mod docker;
 pub mod helm;
 pub mod image;
 pub mod shell;
+pub mod terraform;
 pub mod workload;
 pub mod yaml;
 

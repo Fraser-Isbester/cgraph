@@ -62,6 +62,11 @@ impl Name {
         self.parts.last().map_or("", String::as_str)
     }
 
+    /// Just a name, with nothing about where it is kept.
+    pub fn is_bare(&self) -> bool {
+        self.parts.len() == 1 && !self.open
+    }
+
     /// Everything but a registry host and the name itself.
     pub fn namespace(&self) -> &[String] {
         let end = self.parts.len() - 1;

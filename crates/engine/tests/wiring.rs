@@ -92,7 +92,7 @@ fn what_git_does_not_say_is_reported() {
     let answer = |image: &str| self::answer(image, &tree);
     assert_eq!(answer("shop/api"), "? Makefile:2 builds it from a file that is not in git");
     assert_eq!(answer("shop/other"), "? published under shop, but nothing here builds it");
-    assert!(answer("\"{{ .Values.image }}\"").contains("not a name git determines"));
+    assert!(answer("\"{{ .Values.image }}\"").contains("its name is not in git"));
 }
 
 #[test]
@@ -121,6 +121,32 @@ fn helm_values_fill_in_the_image() {
     ]));
     let l = only(&w);
     assert_eq!((l.image.as_str(), brief(l).as_str()), ("shop/api:3.1", "declared cmd/api"));
+}
+
+#[test]
+fn terraform_modules_and_a_common_prefix() {
+    let w = look(&with(&[
+        ("cmd/api/Dockerfile", "FROM golang\nCOPY . .\nRUN go build ./cmd/api\n"),
+        ("cmd/worker/Dockerfile", "FROM golang\nCOPY . .\nRUN go build ./cmd/worker\n"),
+        (
+            "tf/service/main.tf",
+            "variable \"name\" {}\nvariable \"tag\" {}\nresource \"aws_ecs_task_definition\" \"this\" {\n  family = var.name\n  container_definitions = jsonencode([{ name = \"main\", image = \"shop/acme-store-${var.name}:${var.tag}\" }])\n}\n",
+        ),
+        (
+            "tf/live/main.tf",
+            "module \"api\" {\n  source = \"../service\"\n  name = \"api\"\n}\nmodule \"worker\" {\n  source = \"../service\"\n  name = \"worker\"\n}\nmodule \"other\" {\n  source = \"../service\"\n  name = \"else\"\n}\n",
+        ),
+    ]));
+    let found: Vec<String> =
+        w.links.iter().map(|l| format!("{} {}", l.workload, brief(l))).collect();
+    assert_eq!(
+        found,
+        [
+            "api inferred cmd/api",
+            "else ? published under shop, but nothing here builds it",
+            "worker inferred cmd/worker"
+        ]
+    );
 }
 
 #[test]
@@ -186,7 +212,9 @@ fn builders_without_a_dockerfile() {
         "deploy/skaffold.yaml",
         "apiVersion: skaffold/v4beta1\nbuild:\n  artifacts:\n  - image: worker\n    context: ..\n    jib: {project: cmd/worker}\n",
     )]);
-    assert_eq!(answer("gcr.io/x/worker:1", &tree), "declared cmd/worker");
+    assert_eq!(answer("gcr.io/shop-prod/worker:1", &tree), "declared cmd/worker");
+    // A plain name is no claim to everybody else's worker.
+    assert_eq!(answer("gcr.io/x/worker:1", &tree), "external");
     assert_eq!(answer("ko://example.com/shop/cmd/api", &tree), "declared cmd/api");
     assert!(answer("ko://example.com/other", &tree).starts_with("? ko builds"));
 }

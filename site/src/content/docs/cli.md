@@ -328,7 +328,7 @@ Options:
 ```text wrap
 Follow what runs back to the code it runs
 
-Reads Kubernetes, Helm, Kustomize and Compose files, finds what builds each image, and says where the trail ends when it does. New, and its JSON may still change.
+Reads Kubernetes, Helm, Kustomize, Compose and Terraform files, finds what builds each image, and says where the trail ends when it does. New, and its JSON may still change.
 
 Usage: cgraph wiring [OPTIONS] [PATHS]...
 

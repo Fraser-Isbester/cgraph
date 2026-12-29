@@ -72,10 +72,11 @@ have the same digest whatever path led to them.
 
 `cgraph systems` and `cgraph wiring` read the newest trunk commit of each repository directly and
 need no index. Wiring goes from a container to its image, from the image to whatever builds it, and
-from there to a system. It reads Kubernetes objects, Helm charts, Kustomize and Compose files for the
-first step, and CI workflows, makefiles, scripts, Compose, Skaffold and Cloud Build files for the second.
+from there to a system. It reads Kubernetes objects, Helm charts, Kustomize, Compose and Terraform for
+the first step, and CI workflows, makefiles, scripts, Compose, Skaffold and Cloud Build files for the second.
 
-Nothing is run. Helm templates are filled in from the chart's own default values, and text that
+Nothing is run. Helm templates are filled in from the chart's own default values, Terraform from the
+defaults of its variables and the modules in the same repository, and text that
 depends on anything outside git stays a hole that no name is matched through. Every container gets
 one of four answers: the code it runs, a third party's image, a third party's image configured
 here, or unresolved with the reason. Code is *declared* when files state every step, and *inferred*
@@ -86,15 +87,16 @@ developed against. The share is of containers that look first-party, on the firs
 
 | Unseen repositories | Led to code | Then |
 | --- | --- | --- |
-| 9, among them Airflow, KServe and PostHog | 109 of 158 | 122 of 171 |
-| 10, among them Mimir, KubeRay and Dagster | 56 of 217 | 184 of 217 |
+| 9, among them Airflow, KServe and PostHog | 109 of 158 | 122 of 150 |
+| 10, among them Mimir, KubeRay and Dagster | 56 of 217 | 184 of 212 |
 | 8, among them Superset, Langfuse and KEDA | 64 of 89 | 57 of 89 |
+| 9, among them Windmill, Flyte and RisingWave | 77 of 100 | 82 of 99 |
 
 *Then* is after fixing the general causes, so it is no longer an unseen result. In the second row one
-convention in one repository accounted for 119 of the misses. In the last row 12 of the 64 were found
-by hand to be wrong. They are fixed: 10 became unresolved, which is why the share went down. Expect
-something like the first column on your own repositories, and check an answer with `--why` before
-relying on it.
+convention in one repository accounted for 119 of the misses. The answers were also checked by hand:
+12 of the 64 were wrong, and 11 of the 77. Those are fixed, some by becoming unresolved, but expect
+something like it on your own repositories: seven in ten first-party containers followed, far fewer
+where one unusual convention rules, and one answer in seven wrong. `--why` shows what an answer rests on.
 
 ## Limits
 
@@ -109,8 +111,8 @@ relying on it.
 - Postgres connections are not encrypted.
 - Submodules are other repositories: index them as such.
 - Wiring shows what git declares, never what is running. Values given to Helm at install time, images
-  named in environment variables, Terraform and Bazel are not followed, and a `range` in a Helm
-  template is left out.
+  named in environment variables, Bazel, and Terraform modules from elsewhere are not followed, and
+  a `range` in a Helm template is left out.
 - One large Go module or Python package is one system, however many parts it has.
 
 ## Speed

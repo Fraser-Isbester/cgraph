@@ -259,7 +259,13 @@ fn read_tip(repo: &Repository, trunk: Option<Oid>) -> Result<Tip> {
                 || unit::is_readme(path)
                 || classify::is_yaml(path) && class != Class::Generated
                 || file_name(path).starts_with(".env")
-                || classify::language(path) == Some("Shell"));
+                || classify::language(path) == Some("Shell")
+                // What Terraform fills in for a container service.
+                || path.ends_with(".tpl")
+                || path.ends_with(".tftpl")
+                || path.ends_with(".json")
+                    && class == Class::Config
+                    && text.is_some_and(|t| t.len() < 100_000 && t.contains("\"image\"")));
         Ok(Entry {
             path: path.clone(),
             class,
