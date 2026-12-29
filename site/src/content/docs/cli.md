@@ -55,6 +55,8 @@ Commands:
   coupling    Files that change together
   systems     List the systems in some repositories, and what else is in them
   wiring      Follow what runs back to the code it runs
+  brief       Say where to start: what to read first, what to be careful with, what not to believe
+  map         Show how systems fit together: who uses whom, and how that is known
   verify      Check the index: its invariants, and that a rebuild gives the same result
   serve       Browse the index in a web page
   export      Write the web page and its data as static files
@@ -356,6 +358,79 @@ Options:
 
       --unresolved
           Only what could not be followed
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## cgraph brief
+
+```text wrap
+Say where to start: what to read first, what to be careful with, what not to believe
+
+Picks the systems that explain the most and the files in them to open, each with the reason; the files most likely to need fixes, code that much relies on and nobody active knows, and documents that mention what is gone. New, and its JSON may still change.
+
+Usage: cgraph brief [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+      --json
+          Print JSON
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## cgraph map
+
+```text wrap
+Show how systems fit together: who uses whom, and how that is known
+
+Reads imports, gRPC contracts, the addresses that services are configured with, and commits that changed several systems. New, and its JSON may still change.
+
+Usage: cgraph map [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+      --in <PLACE>
+          Look inside one place, written `repository:directory`
+
+      --all
+          Include examples, tests and tools
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+      --json
+          Print JSON
+
+      --why
+          Show what each link rests on
 
       --frozen
           Answer from the index as it is, without catching up with git first
