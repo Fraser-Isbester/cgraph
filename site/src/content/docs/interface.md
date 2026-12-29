@@ -46,7 +46,7 @@ the map, the layout included, is the same for everyone looking at the same commi
 
 | Key | Does |
 | --- | --- |
-| `/` | Find a symbol or file |
+| `/` | Find a system, file or symbol |
 | `f` | Fit everything |
 | `o` | Focus on the selection, or stop |
 | `h` | Only hot, on or off |

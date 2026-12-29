@@ -43,7 +43,10 @@ struct Stage {
 /// What one stage adds to the image, if the image needs that stage.
 #[derive(Default)]
 struct Part {
-    needs: Vec<usize>,
+    /// The stage it continues.
+    on: Option<usize>,
+    /// Stages it takes files from.
+    takes: Vec<usize>,
     copies: Vec<String>,
     copies_unknown: bool,
     targets: Vec<Target>,
@@ -196,7 +199,7 @@ pub fn parse(text: &str, args: &Vars, stage: Option<&str>) -> Dockerfile {
                 match stages.iter().position(|s| !s.name.is_empty() && s.name == lower) {
                     Some(earlier) => {
                         here = stages[earlier].clone();
-                        part.needs.push(earlier);
+                        part.on = Some(earlier);
                         (entrypoint, command) = parts[earlier].starts.clone();
                     }
                     None => {
@@ -232,7 +235,7 @@ pub fn parse(text: &str, args: &Vars, stage: Option<&str>) -> Dockerfile {
                     let stage = stages.iter().position(|s| s.name == other).or(numbered);
                     if let Some(i) = stage.filter(|i| *i < stages.len()) {
                         here.copy_from(&stages[i], &sources, to);
-                        part.needs.push(i);
+                        part.takes.push(i);
                     }
                     continue;
                 }
@@ -253,7 +256,7 @@ pub fn parse(text: &str, args: &Vars, stage: Option<&str>) -> Dockerfile {
                     };
                     let foreign = field(["from", "", ""]);
                     let stage = foreign.and_then(|(_, f)| stages.iter().position(|s| s.name == f));
-                    part.needs.extend(stage);
+                    part.takes.extend(stage);
                     let foreign = foreign.is_some();
                     let bind = field(["type", "", ""]).is_none_or(|(_, t)| t == "bind");
                     if let (true, false, Some((_, to))) =
@@ -292,18 +295,28 @@ pub fn parse(text: &str, args: &Vars, stage: Option<&str>) -> Dockerfile {
             part.starts = (entrypoint.clone(), command.clone());
         }
     }
-    let mut needed = vec![false; parts.len()];
-    let mut waiting = vec![parts.len() - 1];
-    while let Some(i) = waiting.pop() {
-        if !std::mem::replace(&mut needed[i], true) {
-            waiting.extend(&parts[i].needs);
+    // Whether a stage is needed, and whether what it builds is what the image is for. What goes
+    // into another build is not: a web page that a server embeds, or the packages it needs.
+    let mut needed = vec![None; parts.len()];
+    let mut waiting = vec![(parts.len() - 1, true, true)];
+    while let Some((i, shipped, counts)) = waiting.pop() {
+        if needed[i].is_some_and(|before| before || !counts) {
+            continue;
         }
+        needed[i] = Some(counts);
+        let part = &parts[i];
+        let builds = !part.targets.is_empty() || part.targets_unknown;
+        waiting.extend(part.on.map(|on| (on, shipped, counts)));
+        waiting.extend(part.takes.iter().map(|t| (*t, false, counts && (shipped || !builds))));
     }
-    for (part, _) in parts.into_iter().zip(needed).filter(|(_, needed)| *needed) {
+    for (part, needed) in parts.into_iter().zip(needed) {
+        let Some(counts) = needed else { continue };
         out.copies.extend(part.copies);
-        out.targets.extend(part.targets);
         out.copies_unknown |= part.copies_unknown;
-        out.targets_unknown |= part.targets_unknown;
+        if counts {
+            out.targets.extend(part.targets);
+            out.targets_unknown |= part.targets_unknown;
+        }
     }
     out.base = here.base.clone();
     let mut started = entrypoint;
@@ -617,6 +630,22 @@ mod tests {
         assert_eq!(built(Some("b")), (vec![path("./a")], vec![], Some("/a".into())));
         assert_eq!(built(None), (vec![], vec![], Some("/z".into())));
         assert_eq!(built(Some("lint")).0, [path("./lint")]);
+    }
+
+    #[test]
+    fn what_goes_into_another_build_is_not_what_the_image_is_for() {
+        let kinds = |text: &str| -> Vec<TargetKind> {
+            parse(text).targets.into_iter().map(|t| t.kind).collect()
+        };
+        let page = "FROM n AS ui\nCOPY ui .\nRUN npm run build\nFROM go AS b\nCOPY . .\n\
+                    COPY --from=ui /dist ui/dist\n";
+        let image = "FROM x\nCOPY --from=b /b /b\n";
+        assert_eq!(kinds(&format!("{page}RUN go build ./cmd\n{image}")), [path("./cmd")]);
+        // Here the stage between them only puts things together.
+        assert_eq!(kinds(&format!("{page}{image}")).len(), 1);
+        // And here the page is served next to the program.
+        let both = format!("{page}RUN go build ./cmd\n{image}COPY --from=ui /dist /srv\n");
+        assert_eq!(kinds(&both).len(), 2);
     }
 
     #[test]

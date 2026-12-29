@@ -14,7 +14,7 @@ cgraph systems ~/src/acme    # everything there is
 ```
 
 A path is a repository or a folder of them; without one, it is the repository you are in. These four read
-the newest commit on trunk directly, so they need no index and take seconds on a few million lines.
+the newest commit on trunk directly, so they need no index and take about five seconds on nine million lines.
 `cgraph serve` shows the same as pages. In an indexed repository it opens on the map of systems.
 
 ## Systems

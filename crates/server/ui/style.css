@@ -61,6 +61,8 @@ main { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 
 .unavailable { padding: 40px; }
 #controls { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; pointer-events: none; color: var(--ink-2); }
 #controls > * { pointer-events: auto; }
+/* So that names on the map do not run through them. */
+#controls > :not(.segmented) { background: rgb(14 13 12 / .8); box-shadow: 0 0 0 4px rgb(14 13 12 / .8); border-radius: 5px; }
 #controls label { display: inline-flex; gap: 6px; align-items: center; }
 input[type=checkbox] { accent-color: var(--ci); }
 .segmented { display: inline-flex; background: var(--raised); border: 1px solid var(--line-2); border-radius: 8px; padding: 2px; }

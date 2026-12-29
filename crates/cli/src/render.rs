@@ -577,6 +577,12 @@ impl Out {
         self.line(&format!("  dependency edges by evidence: {}", sources.join(", ")))?;
         let f = &o.focus;
         self.line(&format!("\n{}", self.paint(BOLD, "Focus")))?;
+        if o.generated_from.iter().all(|r| r.commits <= 1) {
+            return self.line(
+                "  This clone has a single commit, so nothing can be called recent.\n  \
+                 `git fetch --unshallow` brings the history.",
+            );
+        }
         self.line(&format!(
             "  half of all activity is in {} of {} symbols; {} have gone cold",
             f.half_of_heat_in, f.symbols, f.cold
@@ -599,7 +605,7 @@ impl Out {
                 span(b),
                 f.cycle_coverage * 100.0
             ))?,
-            _ => self.line("  first commit to trunk: git holds no evidence")?,
+            _ => self.line("  first commit to trunk: git shows too few branches to tell")?,
         }
         let r = &o.reverts;
         self.line(&format!(

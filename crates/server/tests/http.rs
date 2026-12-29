@@ -93,10 +93,11 @@ impl Site {
     }
 }
 
-const ROUTES: [&str; 14] = [
+const ROUTES: [&str; 15] = [
     "/api/overview",
     "/api/map",
     "/api/systems",
+    "/api/places",
     "/api/brief",
     "/api/hot",
     "/api/hot?lens=risk&level=dir&limit=3",

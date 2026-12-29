@@ -24,6 +24,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/overview", get(overview))
         .route("/api/map", get(map))
         .route("/api/systems", get(systems))
+        .route("/api/places", get(places))
         .route("/api/brief", get(brief))
         .route("/api/hot", get(hot))
         .route("/api/detail", get(detail))
@@ -119,6 +120,10 @@ async fn systems(State(app): Ctx, Query(p): Query<Params>) -> Reply {
         atlas.view(scope, p.all).map_err(Failure::NotFound)
     })
     .await
+}
+
+async fn places(State(app): Ctx) -> Reply {
+    from_atlas(app, |atlas| Ok(atlas.places())).await
 }
 
 async fn brief(State(app): Ctx) -> Reply {

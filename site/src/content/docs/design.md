@@ -177,8 +177,14 @@ Measured on a small cloud machine with a release build:
 | --- | --- | --- | --- |
 | 20,000 small generated commits over 400 files | 6.4 s | 0.2 s | 5.8 s |
 | 120 published releases of Tokio, about 600 files | 4.0 s | 0.2 s | 3.9 s |
+| KEDA, 3,200 commits, with its dependencies in git | 68 s | 7 s | 93 s |
+| Argo CD, 12,400 commits, 6,600 files | 107 s | 1 s | 117 s |
+| Dagster, 28,400 commits, 14,900 files | 262 s | 5 s | |
+| PostHog, newest commit only, 79,000 files and 9 million lines | 40 s | 12 s | |
 
-After the first index, only new commits are read.
+After the first index, only new commits are read. Systems, wiring, the map and the brief need no
+index: on PostHog each takes 4 to 5 seconds. In `cgraph serve` and the MCP server the wait is
+once per change and not per question.
 
 ## Not planned
 

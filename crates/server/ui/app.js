@@ -25,6 +25,10 @@ function splitId(id) {
   const at = id.indexOf("::");
   return at < 0 ? [id, null] : [id.slice(0, at), id.slice(at + 2)];
 }
+/** What to say in place of heat about a clone that was made without its history. */
+const noHistory = () => state.overview?.generated_from.every((r) => r.commits <= 1)
+  ? prose("This clone has a single commit, so nothing can be called recent. `git fetch --unshallow` brings the history.")
+  : null;
 const linkTo = (id) => `#/map/${encodeURIComponent(id)}`;
 const place = (scope, id) => `#/systems/${encodeURIComponent(scope || "-")}${id ? `/${encodeURIComponent(id)}` : ""}`;
 /** Text with `code` in it. */
@@ -397,7 +401,7 @@ function hottestPanel() {
   const only = state.view?.kept;
   $("panel").replaceChildren(
     h("h2", {}, past ? `Hottest on ${day(state.view.time)}` : "Hottest now"),
-    past || state.overview.half_life_days !== state.halfLife ? "" : h("p", { class: "dim" }, `Half of all recent activity is in ${count(focus.half_of_heat_in)} of ${count(focus.symbols)} symbols. ${count(focus.cold)} have gone cold.`),
+    past || state.overview.half_life_days !== state.halfLife ? "" : h("p", { class: "dim" }, focus.half_of_heat_in ? `Half of all recent activity is in ${count(focus.half_of_heat_in)} of ${count(focus.symbols)} symbols. ${count(focus.cold)} have gone cold.` : `${count(focus.symbols)} symbols.`),
     only?.hot?.size ? h("p", { class: "dim", id: "focus" }, `Showing only the ${count(only.hot.size)} that hold half of the heat here, and ${count(only.used.size)} more that they use directly.`) : "",
     rows.length ? h("ol", { class: "rank" }, rows.map((r) => h("li", {},
       h("a", { href: linkTo(r.node.id), title: r.node.id },
@@ -406,7 +410,7 @@ function hottestPanel() {
         h("span", { class: "bar" },
           r.ci > 0.004 ? h("i", { style: { width: `${(r.ci / max) * 100}%`, background: CI } }) : null,
           r.delta > 0.004 ? h("i", { style: { width: `${(r.delta / max) * 100}%`, background: DEV } }) : null),
-        h("span", { class: "path" }, splitId(r.node.id)[0].split(":").slice(1).join(":")))))) : h("p", { class: "empty" }, "Everything was cold. A longer half-life remembers further back."),
+        h("span", { class: "path" }, splitId(r.node.id)[0].split(":").slice(1).join(":")))))) : h("p", { class: "empty" }, noHistory() ?? "Everything was cold. A longer half-life remembers further back."),
     rows.length ? legend([{ name: "trunk", color: CI }, { name: "unlanded", color: DEV }]) : "");
 }
 
@@ -594,7 +598,7 @@ async function hotPage() {
       return;
     }
     if (seq !== viewSeq) return;
-    if (!rows.length) { body.replaceChildren(h("p", { class: "empty" }, hot.lens === "delta" ? "Every branch has landed." : "Nothing matches.")); return; }
+    if (!rows.length) { body.replaceChildren(h("p", { class: "empty" }, hot.lens === "delta" ? "Every branch has landed." : noHistory() ?? (hot.q ? "Nothing matches." : "Nothing changed lately."))); return; }
     const max = rows[0].score;
     body.replaceChildren(h("div", { class: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ["Name", "Heat", "Trunk", "Unlanded", "Trend", "Commits", "Authors", "Users", "Last change"].map((t, i) => h("th", { scope: "col", class: i > 1 ? "num" : "" }, t)))),
@@ -651,7 +655,7 @@ async function flowPage() {
     h("p", { class: "lead" }, "How work reaches trunk, from the commit graph and content alone."),
     h("div", { class: "tiles" },
       tile(flow.arrivals_per_week.toFixed(1), "arrivals on trunk per week", `${count(flow.merges)} merges, ${count(flow.by_content)} squashed or rebased, ${count(flow.direct)} direct`),
-      tile(span(flow.cycle_p50), "median, first commit to trunk", flow.cycle_p50 == null ? "git holds no evidence of branches" : `90th percentile ${span(flow.cycle_p90)}; evidence for ${Math.round(flow.cycle_coverage * 100)}% of arrivals`),
+      tile(span(flow.cycle_p50), "median, first commit to trunk", flow.cycle_p50 == null ? "git shows too few branches to tell" : `90th percentile ${span(flow.cycle_p90)}; evidence for ${Math.round(flow.cycle_coverage * 100)}% of arrivals`),
       tile(`${(undone.rate * 100).toFixed(1)}%`, "of trunk commits reverted", `${count(undone.exact)} exact, ${count(undone.partial)} partial, ${count(undone.reapplied)} reapplied`),
       tile(count(branches.active), "active branches", `${count(branches.stale)} stale, ${count(branches.landed)} landed`)),
     buckets.length > 1 ? [
@@ -699,6 +703,18 @@ function grip() {
 
 // ---- search and keys ----
 
+/** The few systems that `q` could mean, best first. */
+function systemsLike(places, q) {
+  const needle = q.toLowerCase();
+  const rank = ([id, name]) => {
+    const at = name.toLowerCase().indexOf(needle);
+    if (at >= 0) return name.length === needle.length ? 0 : at === 0 ? 1 : 2;
+    return id.toLowerCase().includes(needle) ? 3 : 4;
+  };
+  const near = places.map((p) => [rank(p), p]).filter(([r]) => r < 4);
+  return near.sort(([a, p], [b, r]) => a - b || p[0].length - r[0].length).slice(0, 4).map(([, p]) => p);
+}
+
 function search() {
   const input = $("search"), list = $("found");
   let seq = 0, at = -1;
@@ -710,21 +726,25 @@ function search() {
   input.addEventListener("input", async () => {
     const mine = ++seq, q = input.value.trim();
     if (!q) { close(); return; }
-    const ids = await api.search(q).catch(() => []);
+    const [places, ids] = await Promise.all([api.places().catch(() => []), api.search(q).catch(() => [])]);
     if (mine !== seq) return;
-    at = ids.length ? 0 : -1;
-    list.replaceChildren(...(ids.length ? ids.map((id, i) => h("li", { role: "option", id: `found-${i}`, onpointerdown: (e) => { e.preventDefault(); pick(id); } }, h("b", {}, names(id)), h("span", { class: "path" }, splitId(id)[0]))) : [h("li", { class: "empty" }, "No match")]));
-    list.dataset.ids = JSON.stringify(ids);
+    const hits = [
+      ...systemsLike(places, q).map(([id, name]) => ({ to: place(id), name, under: id, system: true })),
+      ...ids.map((id) => ({ to: linkTo(id), name: names(id), under: splitId(id)[0] })),
+    ];
+    at = hits.length ? 0 : -1;
+    list.replaceChildren(...(hits.length ? hits.map((hit, i) => h("li", { role: "option", id: `found-${i}`, onpointerdown: (e) => { e.preventDefault(); pick(hit.to); } }, h("b", {}, hit.name), hit.system ? h("span", { class: "tag" }, "system") : "", h("span", { class: "path" }, hit.under))) : [h("li", { class: "empty" }, "No match")]));
+    list.dataset.hits = JSON.stringify(hits.map((hit) => hit.to));
     list.hidden = false;
     input.setAttribute("aria-expanded", "true");
     mark();
   });
-  const pick = (id) => { location.hash = linkTo(id); input.value = ""; input.blur(); close(); };
+  const pick = (to) => { location.hash = to; input.value = ""; input.blur(); close(); };
   input.addEventListener("keydown", (e) => {
-    const ids = JSON.parse(list.dataset.ids ?? "[]");
-    if (e.key === "ArrowDown") { at = Math.min(at + 1, ids.length - 1); mark(); e.preventDefault(); }
+    const hits = JSON.parse(list.dataset.hits ?? "[]");
+    if (e.key === "ArrowDown") { at = Math.min(at + 1, hits.length - 1); mark(); e.preventDefault(); }
     else if (e.key === "ArrowUp") { at = Math.max(at - 1, 0); mark(); e.preventDefault(); }
-    else if (e.key === "Enter" && !list.hidden && ids[at]) pick(ids[at]);
+    else if (e.key === "Enter" && !list.hidden && hits[at]) pick(hits[at]);
     else if (e.key === "Escape") { close(); input.blur(); }
   });
   input.addEventListener("blur", close);

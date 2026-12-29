@@ -376,6 +376,12 @@ impl Atlas {
         }
     }
 
+    /// Every system by name, with the scope that shows it.
+    pub fn places(&self) -> Vec<(String, String)> {
+        let shown = self.survey.systems.iter().filter(|s| !s.support && s.lines > 0);
+        shown.map(|s| (s.id.clone(), s.name.clone())).collect()
+    }
+
     /// The view of everything and of what can be opened from there, nearest first, until there
     /// are `limit`. Keyed by scope, which is empty for everything.
     pub fn views(&self, limit: usize) -> Vec<(String, View)> {

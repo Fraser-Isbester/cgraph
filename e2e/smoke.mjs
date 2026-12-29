@@ -208,6 +208,10 @@ async function systems(base, name) {
   await shot(page, `${name}-brief`);
   await page.locator(".reading").getByRole("link", { name: "cart", exact: true }).click();
   await page.locator("#panel").getByText("Keeps what somebody is about to buy.").waitFor();
+  await page.locator("#search").fill("web");
+  await page.locator("#found li").first().getByText("system", { exact: true }).waitFor();
+  await page.keyboard.press("Enter");
+  await box("load.js").waitFor();
   assert.deepEqual(page.problems, []);
   await page.close();
 }
