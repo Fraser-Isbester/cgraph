@@ -22,10 +22,14 @@ pub const HOUR: i64 = 3600;
 
 impl Scratch {
     pub fn new() -> Scratch {
+        Scratch::named("repo")
+    }
+
+    pub fn named(name: &str) -> Scratch {
         let dir = tempfile::tempdir().unwrap();
         let mut o = git2::RepositoryInitOptions::new();
-        let repo = Repository::init_opts(dir.path().join("repo"), o.initial_head("trunk").unwrap())
-            .unwrap();
+        let repo =
+            Repository::init_opts(dir.path().join(name), o.initial_head("trunk").unwrap()).unwrap();
         Scratch { dir, repo, clock: START.into() }
     }
 

@@ -7,6 +7,7 @@ use cgraph_engine::model::{DAY, Model};
 use cgraph_engine::survey::{Activity, Kind, Survey, System};
 use cgraph_engine::verify::Check;
 use cgraph_engine::views::*;
+use cgraph_engine::wiring::{Certainty, Link, Outcome, Wiring};
 use serde::Serialize;
 use std::io::{IsTerminal, Write, stdout};
 
@@ -209,6 +210,77 @@ impl Out {
         }
         for r in s.repos.iter().filter(|r| r.shallow) {
             self.line(&format!("{} is a shallow clone: its ages are unknown", safe(&r.name)))?;
+        }
+        Ok(())
+    }
+
+    pub fn wiring(&self, w: &Wiring, all: bool, why: bool, unresolved: bool) -> Result<()> {
+        if self.json {
+            return self.print_json(w);
+        }
+        let shown: Vec<&Link> = w.links.iter().filter(|l| all || !l.support).collect();
+        let (mut declared, mut inferred, mut wraps, mut external, mut lost) = (0, 0, 0, 0, 0);
+        let mut rows = Vec::new();
+        for l in &shown {
+            let (code, style) = match &l.outcome {
+                Outcome::Code { systems, certainty } => {
+                    let sure = *certainty == Certainty::Declared;
+                    *(if sure { &mut declared } else { &mut inferred }) += 1;
+                    let mark = if sure { "" } else { " (inferred)" };
+                    (format!("{}{mark}", systems.join(", ")), GREEN)
+                }
+                Outcome::Wraps { base } => {
+                    wraps += 1;
+                    (format!("only configures {base}"), "")
+                }
+                Outcome::External => {
+                    external += 1;
+                    ("external".to_string(), DIM)
+                }
+                Outcome::Unresolved { reason } => {
+                    lost += 1;
+                    (format!("? {reason}"), RED)
+                }
+            };
+            if unresolved && !matches!(l.outcome, Outcome::Unresolved { .. }) {
+                continue;
+            }
+            let init = if l.init { " (init)" } else { "" };
+            rows.push(vec![
+                (safe(&format!("{}/{}{init}", l.kind, l.workload)), BOLD),
+                (safe(&clip(l.image.split('@').next().unwrap_or_default(), 60)), ""),
+                (safe(&code), style),
+            ]);
+            if why {
+                let defined = std::iter::once(format!("defined in {}", l.defined[0]));
+                for step in defined.chain(l.steps.iter().cloned()) {
+                    rows.push(vec![
+                        (String::new(), ""),
+                        (String::new(), ""),
+                        (safe(&format!("  {step}")), DIM),
+                    ]);
+                }
+            }
+        }
+        self.table(&[("runs", Left), ("image", Left), ("code", Left)], &rows)?;
+        self.line("")?;
+        self.line(&format!(
+            "{}: {} run code here ({inferred} inferred), {wraps} configure another image, \
+             {external} external, {lost} unresolved",
+            plural(shown.len(), "container"),
+            declared + inferred,
+        ))?;
+        if w.links.len() > shown.len() {
+            let hidden = w.links.len() - shown.len();
+            self.line(&format!("{hidden} in examples, tests and tools not shown: add --all"))?;
+        }
+        if !w.unreadable.is_empty() {
+            let some: Vec<String> = w.unreadable.iter().take(5).map(|p| safe(p)).collect();
+            self.line(&format!(
+                "{} could not be read: {}",
+                plural(w.unreadable.len(), "file"),
+                some.join(", ")
+            ))?;
         }
         Ok(())
     }

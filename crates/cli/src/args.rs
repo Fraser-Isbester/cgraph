@@ -126,6 +126,23 @@ pub enum Command {
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
     },
+    /// Follow what runs back to the code it runs
+    ///
+    /// Reads Kubernetes, Helm, Kustomize and Compose files, finds what builds each image, and
+    /// says where the trail ends when it does. New, and its JSON may still change.
+    Wiring {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+        /// Include examples, tests and tools
+        #[arg(long)]
+        all: bool,
+        /// Show how each link was made
+        #[arg(long)]
+        why: bool,
+        /// Only what could not be followed
+        #[arg(long)]
+        unresolved: bool,
+    },
     /// Check the index: its invariants, and that a rebuild gives the same result
     Verify {
         /// Skip the rebuild

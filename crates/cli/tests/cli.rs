@@ -369,6 +369,30 @@ fn agents_on_older_protocols() {
 }
 
 #[test]
+fn wiring_says_what_it_knows_and_what_it_does_not() {
+    let r = Repo::new();
+    let compose = "services:\n  web:\n    build: ./web\n  ghost:\n    image: ${GHOST}\n";
+    r.commit(
+        "trunk",
+        &[
+            ("compose.yaml", compose),
+            ("web/main.py", "print(1)\n"),
+            ("web/Dockerfile", "FROM python\nCOPY . .\nCMD [\"python\", \"main.py\"]\n"),
+        ],
+        "init",
+        T,
+    );
+    let text = r.text(&["wiring", "--why"]);
+    assert!(text.contains(":web") && text.contains("compose.yaml:3 builds web"), "{text}");
+    assert!(text.contains("2 containers: 1 run code here (0 inferred)"), "{text}");
+    let text = r.text(&["wiring", "--unresolved"]);
+    assert!(text.contains("ghost") && !text.contains("/web "), "{text}");
+    let links = r.json(&["wiring"])["links"].as_array().unwrap().clone();
+    let outcomes: Vec<&str> = links.iter().map(|l| l["outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes, ["unresolved", "code"]);
+}
+
+#[test]
 fn systems_need_no_index() {
     let r = Repo::new();
     let hostile = r#"{"name": "x", "description": "a\u001b[2Jb"}"#;

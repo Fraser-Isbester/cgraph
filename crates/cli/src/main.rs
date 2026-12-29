@@ -7,7 +7,7 @@ use args::{Cli, Command, GraphFormat};
 use cgraph_core::graph::Direction;
 use cgraph_engine::index::{self, Options, Report};
 use cgraph_engine::model::Model;
-use cgraph_engine::{git, survey, verify};
+use cgraph_engine::{git, survey, verify, wiring};
 use cgraph_store::Store;
 use clap::Parser;
 use render::Out;
@@ -167,10 +167,18 @@ fn run(cli: Cli) -> Result<bool> {
         return Ok(true);
     }
 
+    if let Command::Wiring { paths, all, why, unresolved } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.wiring(&wiring::wiring(&paths)?, all, why, unresolved)?;
+        return Ok(true);
+    }
+
     let target = Target::resolve(cli.db.as_deref(), &here)?;
     let model = || target.model(cli.frozen);
     match cli.command {
-        Command::Index { .. } | Command::Systems { .. } => unreachable!("handled above"),
+        Command::Index { .. } | Command::Systems { .. } | Command::Wiring { .. } => {
+            unreachable!("handled above")
+        }
         Command::Hot { view, level, limit, half_life, as_of, filter, all } => {
             let query = cgraph_engine::views::HotQuery {
                 lens: view.into(),

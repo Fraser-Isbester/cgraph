@@ -258,6 +258,7 @@ fn read_tip(repo: &Repository, trunk: Option<Oid>) -> Result<Tip> {
                 || unit::is_package_manifest(path)
                 || unit::is_readme(path)
                 || classify::is_yaml(path) && class != Class::Generated
+                || file_name(path).starts_with(".env")
                 || classify::language(path) == Some("Shell"));
         Ok(Entry {
             path: path.clone(),
@@ -292,7 +293,7 @@ pub(crate) fn owner(systems: &HashMap<&str, usize>, path: &str) -> Option<usize>
     }
 }
 
-fn systems_of(tip: &Tip, unowned: &mut Tally) -> Vec<System> {
+pub(crate) fn systems_of(tip: &Tip, unowned: &mut Tally) -> Vec<System> {
     #[derive(Default)]
     struct Found {
         name: Option<String>,

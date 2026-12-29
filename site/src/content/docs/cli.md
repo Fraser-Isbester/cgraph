@@ -54,6 +54,7 @@ Commands:
   reverts     Work that was undone, found by content
   coupling    Files that change together
   systems     List the systems in some repositories, and what else is in them
+  wiring      Follow what runs back to the code it runs
   verify      Check the index: its invariants, and that a rebuild gives the same result
   serve       Browse the index in a web page
   export      Write the web page and its data as static files
@@ -314,6 +315,47 @@ Options:
 
       --json
           Print JSON
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## cgraph wiring
+
+```text wrap
+Follow what runs back to the code it runs
+
+Reads Kubernetes, Helm, Kustomize and Compose files, finds what builds each image, and says where the trail ends when it does. New, and its JSON may still change.
+
+Usage: cgraph wiring [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --all
+          Include examples, tests and tools
+
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+      --why
+          Show how each link was made
+
+      --json
+          Print JSON
+
+      --unresolved
+          Only what could not be followed
 
       --frozen
           Answer from the index as it is, without catching up with git first

@@ -23,6 +23,8 @@ and a guess is never shown as a fact.
 *Done when* it lists the systems in a folder of clones, and checking the list by hand finds few
 missing or bogus ones.
 
+*Now:* `cgraph systems`.
+
 ### 2. Wiring: how does it run?
 
 - Follow each Kubernetes, Helm, Kustomize and Compose workload to its image, the Dockerfile that
@@ -31,6 +33,10 @@ missing or bogus ones.
 
 *Done when* most first-party workloads in real public repositories lead to code, and the share that
 does not is reported.
+
+*Now:* `cgraph wiring`, without Terraform. The [design notes](site/src/content/docs/design.md) have
+the measurements. Between a quarter and three quarters of first-party workloads led to code in
+repositories it had never seen, depending mostly on whether their conventions were known.
 
 ### 3. System map: how does it fit together?
 

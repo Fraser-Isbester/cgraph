@@ -4,6 +4,13 @@ Versions follow [semantic versioning](https://semver.org). The command line, the
 prints, the MCP tools and the HTTP API are the public interface. The index format is not:
 a newer cgraph rebuilds an older index from git.
 
+## Unreleased
+
+- `cgraph systems` lists what is in a set of repositories: programs and packages, their size, age and
+  activity, who works on them, and what they say about themselves. New, and its JSON may still change.
+- `cgraph wiring` follows Kubernetes, Helm, Kustomize and Compose workloads to the image they run,
+  what builds it, and the code inside, and says why when it cannot. New, and its JSON may still change.
+
 ## 1.0.0
 
 First release.

@@ -68,6 +68,34 @@ have the same digest whatever path led to them.
 - **`core` takes digests and indices**, so another way of hashing code, or another version control
   system, would stay below it.
 
+## From what runs to its code
+
+`cgraph systems` and `cgraph wiring` read the newest trunk commit of each repository directly and
+need no index. Wiring goes from a container to its image, from the image to whatever builds it, and
+from there to a system. It reads Kubernetes objects, Helm charts, Kustomize and Compose files for the
+first step, and CI workflows, makefiles, scripts, Compose, Skaffold and Cloud Build files for the second.
+
+Nothing is run. Helm templates are filled in from the chart's own default values, and text that
+depends on anything outside git stays a hole that no name is matched through. Every container gets
+one of four answers: the code it runs, a third party's image, a third party's image configured
+here, or unresolved with the reason. Code is *declared* when files state every step, and *inferred*
+when one step rests on names or places being alike. `--why` shows the steps.
+
+It is a reading of conventions, so it was measured on public repositories that it had not been
+developed against. The share is of containers that look first-party, on the first run:
+
+| Unseen repositories | Led to code | Then |
+| --- | --- | --- |
+| 9, among them Airflow, KServe and PostHog | 109 of 158 | 122 of 171 |
+| 10, among them Mimir, KubeRay and Dagster | 56 of 217 | 184 of 217 |
+| 8, among them Superset, Langfuse and KEDA | 64 of 89 | 57 of 89 |
+
+*Then* is after fixing the general causes, so it is no longer an unseen result. In the second row one
+convention in one repository accounted for 119 of the misses. In the last row 12 of the 64 were found
+by hand to be wrong. They are fixed: 10 became unresolved, which is why the share went down. Expect
+something like the first column on your own repositories, and check an answer with `--why` before
+relying on it.
+
 ## Limits
 
 - Edges are syntactic. Calls through interfaces, callbacks and reflection are missed, and edges
@@ -80,6 +108,10 @@ have the same digest whatever path led to them.
 - SHA-1 repositories only.
 - Postgres connections are not encrypted.
 - Submodules are other repositories: index them as such.
+- Wiring shows what git declares, never what is running. Values given to Helm at install time, images
+  named in environment variables, Terraform and Bazel are not followed, and a `range` in a Helm
+  template is left out.
+- One large Go module or Python package is one system, however many parts it has.
 
 ## Speed
 
