@@ -103,6 +103,7 @@ Options:
       --json            Print JSON
       --rebuild         Start over from nothing
       --frozen          Answer from the index as it is, without catching up with git first
+      --scip <FILE>     SCIP index of the repository, for links as a compiler sees them. Holds for each file until it changes
       --verify          Then prove the result equal to a rebuild
   -h, --help            Print help
 ```

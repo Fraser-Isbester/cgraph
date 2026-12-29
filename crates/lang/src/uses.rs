@@ -1,6 +1,6 @@
 //! What a source file says it uses, read line by line.
 //!
-//! [`outline`](crate::outline) reads three languages fully. This reads more of them, only as
+//! [`outline`](crate::outline) reads some languages fully. This reads more of them, only as
 //! far as their imports and the names of the services they serve or call: enough to say which
 //! part of a codebase needs which other part. [`Index`] turns an import into a file or
 //! directory in git, or into nothing when it is somebody else's.

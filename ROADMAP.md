@@ -47,6 +47,8 @@ to code, and 11 of those answers were wrong.
 
 *Done when* the first screen is enough to sketch an unfamiliar architecture.
 
+*Now:* the first page of `cgraph serve`, and `cgraph map`. OpenAPI contracts are not read yet.
+
 ### 4. Orientation brief: where to start?
 
 - A reading order, the systems most depended on, the risky areas with reasons, and the documents
@@ -55,10 +57,18 @@ to code, and 11 of those answers were wrong.
 
 *Done when* it is worth more than an hour of browsing.
 
+*Now:* `cgraph brief`, the Brief page, and `orient` over MCP. The ranking of risky files was tested
+against [where fixes landed](site/src/content/docs/design.md#where-fixes-land). Whether the
+whole is worth that hour is for people to say.
+
 ### 5. Depth: how does this one work?
 
 - More languages, starting with TypeScript, and better links through methods and interfaces.
 - Accept SCIP indexes from anyone who has them.
+
+*Now:* TypeScript and JavaScript are in, `cgraph index --scip` takes an index, and links are
+[measured against compilers](site/src/content/docs/design.md#who-calls-whom): nearly all right, and seven to
+nine in ten of the uses of a method found. More languages are open.
 
 ## Past the line
 

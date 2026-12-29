@@ -244,6 +244,8 @@ struct Module {
     root: String,
     names: HashMap<String, NodeIx>,
     imports: HashMap<String, Import>,
+    /// Rust: names imported twice, once for each kind of thing that they are.
+    rivals: HashMap<String, Import>,
     /// Go: imports without an alias, until `name_go_imports` can tell what they bind.
     unnamed: Vec<Import>,
     globs: Vec<Import>,
@@ -633,7 +635,10 @@ impl Linker {
                 "*" => self.modules[module].globs.push(i.clone()),
                 _ if i.implied => self.modules[module].unnamed.push(i.clone()),
                 name => {
-                    self.modules[module].imports.insert(name.to_string(), i.clone());
+                    let before = self.modules[module].imports.insert(name.to_string(), i.clone());
+                    if let Some(before) = before.filter(|_| o.language == Language::Rust) {
+                        self.modules[module].rivals.insert(name.to_string(), before);
+                    }
                 }
             }
         }
@@ -1103,9 +1108,12 @@ impl Linker {
         {
             return hit;
         }
-        // An inline `mod x { .. }` is both a symbol and a namespace to go on into.
+        // An inline `mod x { .. }` is both a symbol and a namespace to go on into, and a function
+        // can have the name of a module.
         let inline = |n: NodeIx| {
-            let within = !rest.is_empty() && self.graph.node(n).kind == NodeKind::Module;
+            use NodeKind::{Constant, Function, Macro, Module};
+            let kind = self.graph.node(n).kind;
+            let within = !rest.is_empty() && matches!(kind, Module | Function | Macro | Constant);
             within.then(|| self.child(m, head)).flatten()
         };
         if let Some(&n) = module.names.get(head)
@@ -1119,7 +1127,14 @@ impl Linker {
         if let Some(import) = module.imports.get(head)
             && let Some(hit) = self.follow(m, import, rest, hops + 1)
         {
-            return Some(hit);
+            // `use a::Load` for a trait and `use a_macros::Load` for what derives it.
+            let settled = |hit| match hit {
+                Hit::Node(n) => self.graph.node(n).name != *parts.last().unwrap_or(&head),
+                Hit::Module(_) => false,
+            };
+            let rival = module.rivals.get(head).filter(|_| settled(hit));
+            let rival = rival.and_then(|r| self.follow(m, r, rest, hops + 1));
+            return Some(rival.filter(|&r| !settled(r)).unwrap_or(hit));
         }
         if let Some(package) = module.package
             && let Some(&n) = self.modules[package].names.get(head)

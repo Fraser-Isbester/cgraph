@@ -6,7 +6,29 @@ description: How to read the map, and what the other pages show.
 `cgraph serve` opens a read-only page on your own machine. It follows your repository: commit or
 fetch, and within a couple of seconds the page updates and a ripple marks what changed.
 
-## The map
+## Systems
+
+![The systems of cgraph's own repository](../../assets/systems.jpg)
+
+The first page shows the systems in what you indexed, and whatever uses something above what it uses.
+A box says what the system is, in its own words where it has any, and how large it is.
+
+- **The bar at its edge** is heat: the brighter, the more was changed lately.
+- **A line** is a dependency: grey for imports, blue for a gRPC contract or an address in
+  configuration, dashed where cgraph is guessing. Yellow lines go up instead of down, which is where layers are
+  crossed. Lines that follow from others show when you point at a box.
+- **Select a box** for its links, each with the file and line it was read from, and for the systems
+  that change together with it.
+- **Open a box** to go in, down to files. The trail at the top leads back out.
+
+[Find your way around](../orient/) says where all this comes from.
+
+## Brief
+
+Where to start reading and why, what is likely to need fixes, what nobody active knows, and which documents
+are out of date. Every name leads to its place on the map.
+
+## Code
 
 ![The map with one function selected](../../assets/detail.jpg)
 
@@ -52,7 +74,7 @@ edge of the panel to make it wider.
 
 The map needs WebGL 2. The other pages do not.
 
-## The other pages
+## Hot, Branches and Flow
 
 - **Hot** is the ranking as a table, by symbol, file or directory.
 - **Branches** lists unlanded work and where it overlaps.

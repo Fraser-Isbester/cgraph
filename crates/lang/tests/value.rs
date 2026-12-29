@@ -122,6 +122,31 @@ fn rust_values() {
 }
 
 #[test]
+fn one_rust_name_for_several_things() {
+    let g = graph(&[
+        ("r:a/Cargo.toml", "[package]\nname = \"a\"\n[dependencies]\na-macros = \"1\"\n"),
+        (
+            "r:a/src/lib.rs",
+            "mod t;\npub use t::Load;\npub use a_macros::Load;\n\npub struct S;\nimpl Load for S {}\n",
+        ),
+        ("r:a/src/t.rs", "pub trait Load {}\n"),
+        ("r:a-macros/Cargo.toml", "[package]\nname = \"a-macros\"\n"),
+        (
+            "r:a-macros/src/lib.rs",
+            "mod load;\nuse Kind::Load;\nenum Kind { Load }\npub fn load() { load::expand(); }\n",
+        ),
+        ("r:a-macros/src/load.rs", "pub fn expand() {}\n"),
+    ]);
+    has(
+        &g,
+        &[
+            "r:a/src/lib.rs::S -implements> r:a/src/t.rs::Load",
+            "r:a-macros/src/lib.rs::load -calls> r:a-macros/src/load.rs::expand",
+        ],
+    );
+}
+
+#[test]
 fn each_rust_test_is_a_crate_of_its_own() {
     let g = graph(&[
         ("r:Cargo.toml", "[package]\nname = \"x\"\n"),

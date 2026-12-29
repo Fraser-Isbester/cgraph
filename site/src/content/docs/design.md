@@ -62,11 +62,65 @@ have the same digest whatever path led to them.
 
 ## Extension points
 
-- **`EdgeProvider`** takes edges from anything that knows more, such as a SCIP or LSIF index. Every
-  edge carries its provenance, and better evidence outranks a guess without deleting anything.
+- **`EdgeProvider`** takes edges from anything that knows more. SCIP indexes come in this way. Every
+  edge carries its provenance, and better evidence outranks a guess. A provider can also say that it knows
+  all about a file, and then the guesses made in that file are dropped.
 - **`Store`** is a small trait, so other databases need no change above it.
 - **`core` takes digests and indices**, so another way of hashing code, or another version control
   system, would stay below it.
+
+## Who calls whom
+
+For `s.close()`, cgraph asks what `s` is. An outline keeps such questions as small expressions, "the result
+of `open` in `store`" or "the elements of field `sinks` of this type", and the linker answers them once every file is
+known, following declared types, constructors, results of functions, fields, loops, embedding and
+inheritance. Parsing a file stays independent of all others, which is what makes an index incremental.
+
+Go types are matched to interfaces by the names and signatures of their methods, and marked `inferred`,
+because generics and embedded interfaces from elsewhere are not taken into account.
+
+Where the type stays unknown there is no link. Earlier versions linked a call to the only method of
+that name. Compared with compilers, that guess was right in 34 to 65 of 100 cases in Go and Rust, so it is
+gone there. In Python it was right in 79 to 98, and it stays, marked `inferred`.
+
+This compares the links with SCIP indexes, made by the languages' own compilers and type checkers, of
+repositories that were not used in development:
+
+| | Links right | Methods found |
+| --- | --- | --- |
+| Go: Gitea, Jaeger | 99.99% of 150,853 | 94% |
+| TypeScript: Excalidraw, Hono | 99.98% of 28,187 | 78% |
+| Python: Feast, Werkzeug, HTTPX | 99.8% of 36,838 | 71%, and 115 of 120 guesses right |
+| Rust: ripgrep, axum | 99.6% of 11,262 | 77% |
+
+*Links right* leaves out the places where the index names nothing cgraph could be compared with. *Methods found*
+is the share of uses of a method that cgraph links to it. Functions, which need no types, are
+found in more than 95% except in Rust, where macros hide some. A codebase that wraps most of its code in macros
+does far worse: in Tokio it is one method in three. The misses are mostly callbacks, macros and
+inferred generics, and a [SCIP index](../start/#links-from-a-compiler) fills them in.
+
+To repeat it: `cargo run --release -p cgraph-lang --example links -- <checkout> <index.scip>`.
+
+A supplied index does not say which commit it was made from. For each file cgraph checks that the names are
+where the index has them, and leaves the file out if they are not. What it takes is stored with that version
+of the file and goes when the file changes. `verify` compares only what follows from git, so an index
+you supply never counts as a difference.
+
+## Where fixes land
+
+The brief ranks files by how much they changed lately, a change losing half its weight every 180 days. That was
+picked by standing at past dates in twenty public repositories and counting which files the next 180
+days' fixes touched. The score is the share of those that a ranking's first 20 files caught, out of what the best
+possible 20 would have caught, on average over 38 dates:
+
+| Ranked by | Score |
+| --- | --- |
+| Changes, recent ones counting more | 0.61 |
+| Past fixes | 0.54 |
+| Number of changes | 0.53 |
+
+It beat plain counting on 29 of the 38 dates. "Fix" means that the commit message says so. The script is
+[`bench/fixes.py`](https://github.com/Fraser-Isbester/cgraph/blob/main/bench/fixes.py).
 
 ## From what runs to its code
 
@@ -100,9 +154,9 @@ where one unusual convention rules, and one answer in seven wrong. `--why` shows
 
 ## Limits
 
-- Edges are syntactic. Calls through interfaces, callbacks and reflection are missed, and edges
-  matched by name alone are marked `inferred`. When several methods share a name, a call through a
-  value is linked to none of them, and the symbol says its users may be incomplete.
+- Links are worked out without a compiler, as [measured above](#who-calls-whom). Callbacks, reflection, code
+  inside macros and values of unknown type are missed. When several methods share a name, the symbol says that its users may be
+  incomplete.
 - Edits made while resolving a conflict in a merge commit are not attributed to anyone.
 - A squash of a deleted or edited branch is one direct commit.
 - Tags and stashes are not looked at. Branches and remote branches are.

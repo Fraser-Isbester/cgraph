@@ -17,6 +17,13 @@ a newer cgraph rebuilds an older index from git.
 - `cgraph brief`, and a page and an MCP tool for it, says where to start: what to read first and why, the
   files most likely to need fixes, code that much relies on and nobody active knows, systems that change
   together for no visible reason, and documents that are out of date. New, and its JSON may still change.
+- TypeScript and JavaScript are read down to functions, methods and types.
+- Who calls whom now follows what a value is: declared types, constructors, results, fields, loops, embedding
+  and inheritance. In Go, Rust and TypeScript a call is no longer linked to a method because the name is the only one of
+  its kind, which was wrong a third of the time or more. Expect other numbers wherever dependents count.
+- Go types are linked to the interfaces they satisfy, and overriding methods to what they override.
+- `cgraph index --scip <FILE>` takes links from a compiler's index, file by file, for as long as the file
+  is as the index describes it.
 - MCP: `orient` gives that brief and no longer waits for an index. New tools `map` and `runs`.
 
 ## 1.0.0

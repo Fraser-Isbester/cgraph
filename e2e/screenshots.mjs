@@ -24,9 +24,9 @@ try {
   const url = String(line).match(/http:\S+/)[0];
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
-  const open = async (width, height) => {
+  const open = async (width, height, view = "map") => {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
-    await page.goto(url);
+    await page.goto(new URL(`#/${view}`, url).href);
     await page.waitForTimeout(6000); // The layout has no "finished" signal; it settles well inside this.
     return page;
   };
@@ -35,6 +35,7 @@ try {
   // Each size is the one it is shown at, so the text stays readable.
   await save(await open(1152, 740), "map");
   await save(await open(390, 620), "map-phone");
+  await save(await open(960, 640, "systems"), "systems");
   const detail = await open(960, 640);
   await detail.getByText("Linker.go_module", { exact: true }).first().click();
   await detail.waitForTimeout(3000);
