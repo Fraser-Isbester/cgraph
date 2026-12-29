@@ -229,7 +229,7 @@ fn append(
 }
 
 /// Parallel map with one repository handle per worker, which libgit2 requires.
-fn with_repo<T: Sync, U: Send>(
+pub(crate) fn with_repo<T: Sync, U: Send>(
     path: &Path,
     items: &[T],
     f: impl Fn(&Repository, &T) -> Result<U> + Sync,

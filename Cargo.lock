@@ -312,6 +312,7 @@ dependencies = [
  "blake3",
  "cgraph-core",
  "serde",
+ "serde_json",
  "toml",
  "tree-sitter",
  "tree-sitter-go",

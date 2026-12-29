@@ -4,6 +4,7 @@ use crate::args::date;
 use anyhow::Result;
 use cgraph_engine::index::Report;
 use cgraph_engine::model::{DAY, Model};
+use cgraph_engine::survey::{Activity, Kind, Survey, System};
 use cgraph_engine::verify::Check;
 use cgraph_engine::views::*;
 use serde::Serialize;
@@ -40,6 +41,14 @@ fn clip(text: &str, max: usize) -> String {
         return text.to_string();
     }
     format!("…{}", text.chars().skip(n - max + 1).collect::<String>())
+}
+
+/// Keep the start, for prose.
+fn start(text: &str, max: usize) -> String {
+    if width(text) <= max {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(max - 1).collect::<String>().trim_end())
 }
 
 /// Whatever a repository contains comes from strangers. Keep it from driving the terminal.
@@ -118,6 +127,88 @@ impl Out {
             let cells: Vec<String> =
                 r.iter().enumerate().map(|(i, (t, s))| cell(i, t, s)).collect();
             writeln!(out, "{}", cells.join("  "))?;
+        }
+        Ok(())
+    }
+
+    pub fn survey(&self, s: &Survey, all: bool, limit: usize) -> Result<()> {
+        if self.json {
+            return self.print_json(s);
+        }
+        let shown: Vec<&System> = s.systems.iter().filter(|x| all || !x.support).collect();
+        let rows: Vec<_> = shown
+            .iter()
+            .take(limit)
+            .map(|x| {
+                let state = match x.activity {
+                    Activity::Active => ("active", GREEN),
+                    Activity::Quiet => ("quiet", ""),
+                    Activity::Dormant => ("dormant", DIM),
+                    Activity::Unknown => ("?", DIM),
+                };
+                let kind = if x.kind == Kind::Program { "program" } else { "package" };
+                let since = |t: Option<i64>| t.map_or("?".into(), |t| span((s.as_of - t).max(0)));
+                let languages: Vec<&str> =
+                    x.languages.iter().take(2).map(|l| l.0.as_str()).collect();
+                vec![
+                    (safe(&clip(&x.id, 60)), BOLD),
+                    (kind.to_string(), ""),
+                    (x.lines.to_string(), ""),
+                    (languages.join(", "), ""),
+                    (since(x.first), ""),
+                    (state.0.to_string(), state.1),
+                    (x.recent_commits.to_string(), ""),
+                    (safe(x.authors.first().map_or("", |a| a.0.as_str())), ""),
+                    (safe(&start(x.about.as_ref().map_or("", |a| a.0.as_str()), 70)), DIM),
+                ]
+            })
+            .collect();
+        self.table(
+            &[
+                ("system", Left),
+                ("kind", Left),
+                ("lines", Right),
+                ("languages", Left),
+                ("age", Right),
+                ("state", Left),
+                ("90d", Right),
+                ("most commits by", Left),
+                ("in its own words", Left),
+            ],
+            &rows,
+        )?;
+        self.line("")?;
+        if shown.len() > limit {
+            self.line(&format!("{} more: raise --limit", shown.len() - limit))?;
+        }
+        let hidden = s.systems.len() - shown.len();
+        if hidden > 0 {
+            self.line(&format!("{hidden} examples, tests and tools not shown: add --all"))?;
+        }
+        if s.unowned.files > 0 {
+            self.line(&format!(
+                "{} of code, {} lines, in no system",
+                plural(s.unowned.files, "file"),
+                s.unowned.lines
+            ))?;
+        }
+        let mix: Vec<String> =
+            s.classes.iter().map(|(c, t)| format!("{} {}", t.files, c.name())).collect();
+        self.line(&format!(
+            "{}: {}",
+            match s.repos.len() {
+                1 => "1 repository".to_string(),
+                n => format!("{n} repositories"),
+            },
+            mix.join(", ")
+        ))?;
+        if !s.unknown.is_empty() {
+            let kinds: Vec<String> =
+                s.unknown.iter().take(8).map(|(e, n)| format!("{} ×{n}", safe(e))).collect();
+            self.line(&self.paint(DIM, &format!("unknown: {}", kinds.join(", "))))?;
+        }
+        for r in s.repos.iter().filter(|r| r.shallow) {
+            self.line(&format!("{} is a shallow clone: its ages are unknown", safe(&r.name)))?;
         }
         Ok(())
     }

@@ -367,3 +367,15 @@ fn agents_on_older_protocols() {
     assert_eq!(got[1]["result"]["tools"].as_array().unwrap().len(), 6);
     assert_eq!(got[2]["error"]["code"], -32601);
 }
+
+#[test]
+fn systems_need_no_index() {
+    let r = Repo::new();
+    let hostile = r#"{"name": "x", "description": "a\u001b[2Jb"}"#;
+    r.commit("trunk", &[("web/package.json", hostile), ("web/a.js", "1\n")], "init", T);
+    let text = r.text(&["systems"]);
+    assert!(text.contains(":web") && text.contains("[2Jb"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert_eq!(r.json(&["systems"])["systems"][0]["dir"], "web");
+    assert!(!r.dir.path().join(".git/cgraph").exists());
+}

@@ -232,7 +232,7 @@ thread_local! {
     static PARSERS: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
 }
 
-fn looks_generated(text: &str) -> bool {
+pub(crate) fn looks_generated(text: &str) -> bool {
     text.lines().take(20).any(|l| {
         let l = l.trim_start();
         (l.starts_with("//") || l.starts_with('#') || l.starts_with("/*"))

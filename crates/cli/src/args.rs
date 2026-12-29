@@ -114,6 +114,18 @@ pub enum Command {
         #[arg(long)]
         hidden: bool,
     },
+    /// List the systems in some repositories, and what else is in them
+    ///
+    /// Reads git directly, so nothing has to be indexed first. New, and its JSON may still change.
+    Systems {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+        /// Include examples, tests and tools
+        #[arg(long)]
+        all: bool,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Check the index: its invariants, and that a rebuild gives the same result
     Verify {
         /// Skip the rebuild
