@@ -14,6 +14,10 @@ a newer cgraph rebuilds an older index from git.
   gRPC contracts, configuration and shared commits, each with where it was read. Every box opens, down to
   files and the code map. `cgraph map` prints the same. New, and its JSON may still change.
 - `cgraph serve` in a repository without an index shows its systems at once, and how far indexing is.
+- `cgraph brief`, and a page and an MCP tool for it, says where to start: what to read first and why, the
+  files most likely to need fixes, code that much relies on and nobody active knows, systems that change
+  together for no visible reason, and documents that are out of date. New, and its JSON may still change.
+- MCP: `orient` gives that brief and no longer waits for an index. New tools `map` and `runs`.
 
 ## 1.0.0
 

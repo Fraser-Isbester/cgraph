@@ -124,6 +124,19 @@ input[type=checkbox] { accent-color: var(--ci); }
 .apart { fill: var(--ink-2); font-size: 12px; }
 blockquote { margin: 0 0 14px; padding-left: 12px; border-left: 2px solid var(--line-2); overflow-wrap: anywhere; }
 cite { display: block; font: 12px/1.4 var(--mono); color: var(--ink-2); margin-top: 4px; }
+.lead cite { margin-top: 6px; }
+#page h2 { font-size: 17px; }
+.reading { counter-reset: n; list-style: none; padding: 0; }
+.reading > li { counter-increment: n; position: relative; padding: 0 0 26px 46px; max-width: 86ch; }
+.reading > li::before { content: counter(n); position: absolute; left: 0; top: 0; width: 26px; height: 26px; border: 1px solid var(--line-2); border-radius: 50%; display: grid; place-items: center; font-size: 13px; color: var(--ink-2); }
+.reading > li:not(:last-child)::after { content: ""; position: absolute; left: 13px; top: 33px; bottom: 7px; border-left: 1px solid var(--line); }
+.reading h3 { font-size: 15.5px; margin: 2px 0 6px; display: flex; flex-wrap: wrap; gap: 0 10px; align-items: baseline; }
+.reading h3 .dim { font-weight: 400; font-size: 13px; }
+.reading p { margin: 0 0 8px; }
+.reads { list-style: none; padding: 0; margin: 0 0 8px; }
+.reads li { display: flex; flex-wrap: wrap; gap: 0 14px; padding: 2px 0; }
+.reasons { list-style: none; padding: 0; max-width: 86ch; }
+.reasons li { padding: 8px 0; border-top: 1px solid var(--line); }
 .button { background: var(--raised); border: 1px solid var(--line-2); border-radius: 6px; padding: 3px 11px; text-decoration: none; }
 .button:hover { border-color: var(--ink-3); }
 .ends summary { cursor: pointer; padding: 3px 0; overflow-wrap: anywhere; }

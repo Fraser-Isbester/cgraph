@@ -93,10 +93,11 @@ impl Site {
     }
 }
 
-const ROUTES: [&str; 13] = [
+const ROUTES: [&str; 14] = [
     "/api/overview",
     "/api/map",
     "/api/systems",
+    "/api/brief",
     "/api/hot",
     "/api/hot?lens=risk&level=dir&limit=3",
     "/api/detail?id=repo:lib.py::helper",

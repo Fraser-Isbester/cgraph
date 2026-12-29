@@ -8,6 +8,7 @@ use cgraph_core::graph::Direction;
 use cgraph_engine::atlas::Atlas;
 use cgraph_engine::index::{self, Options, Report};
 use cgraph_engine::model::Model;
+use cgraph_engine::survey::Source;
 use cgraph_engine::survey::{self, Ground};
 use cgraph_engine::{git, verify, wiring};
 use cgraph_store::Store;
@@ -73,9 +74,17 @@ impl Target {
             .is_ok_and(|r| same(&git::default_store(&r), Path::new(&self.store)))
     }
 
+    /// The repositories themselves, for what is read from them and not from an index.
+    pub fn sources(&self) -> Result<Vec<Source>> {
+        if let Some(home) = &self.home {
+            return Ok(vec![Source { path: home.clone(), ..Source::default() }]);
+        }
+        let repos = cgraph_store::open_read_only(&self.store)?.repos()?;
+        Ok(repos.iter().map(Source::of).collect())
+    }
+
     /// Whether nothing has been indexed here yet.
-    #[cfg(feature = "serve")]
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         !Path::new(&self.store).exists()
             || cgraph_store::open_read_only(&self.store)
                 .and_then(|mut s| s.repos())
@@ -188,6 +197,11 @@ fn run(cli: Cli) -> Result<bool> {
         return Ok(true);
     }
 
+    if let Command::Brief { paths } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.brief(&Atlas::new(ground(&paths)?).brief())?;
+        return Ok(true);
+    }
     if let Command::Map { paths, inside, all, why } = cli.command {
         let paths = if paths.is_empty() { vec![here] } else { paths };
         out.map(&Atlas::new(ground(&paths)?).view(inside.as_deref(), all)?, why)?;
@@ -200,6 +214,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Index { .. }
         | Command::Systems { .. }
         | Command::Wiring { .. }
+        | Command::Brief { .. }
         | Command::Map { .. } => {
             unreachable!("handled above")
         }

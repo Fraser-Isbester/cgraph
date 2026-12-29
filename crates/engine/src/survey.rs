@@ -8,6 +8,7 @@ use crate::index::with_repo;
 use crate::model::DAY;
 use anyhow::{Context, Result, bail};
 use cgraph_lang::classify::{self, Class, file_name, parent};
+use cgraph_lang::docs;
 use cgraph_lang::unit;
 use cgraph_lang::uses::{self, Role};
 use cgraph_store::Oid;
@@ -117,6 +118,10 @@ pub(crate) struct Entry {
     pub variables: HashSet<String>,
     /// gRPC services it defines.
     pub services: Vec<(String, u32)>,
+    /// What it says about the package or program it is part of.
+    pub doc: Option<String>,
+    /// Of documents: the paths they mention.
+    pub mentions: Vec<docs::Mention>,
 }
 
 pub(crate) struct Tip {
@@ -165,6 +170,22 @@ pub struct Source {
     pub name: Option<String>,
     /// The branch that counts as trunk, when that is not for git to say.
     pub trunk: Option<String>,
+}
+
+impl Source {
+    /// Where an indexed repository was read from.
+    pub fn of(repo: &cgraph_store::Repo) -> Source {
+        Source {
+            path: repo.location.clone().into(),
+            name: Some(repo.name.clone()),
+            trunk: repo.trunk_pinned.then(|| repo.trunk_name.clone()),
+        }
+    }
+
+    /// The commit that would be read.
+    pub fn tip(&self) -> Result<Option<Oid>> {
+        Ok(git::refs(&git::open(&self.path)?, self.trunk.as_deref())?.trunk)
+    }
 }
 
 /// Every repository in `paths`, in a fixed order.
@@ -324,6 +345,10 @@ fn read_tip(repo: &Repository, trunk: Option<Oid>) -> Result<Tip> {
             variables: code.map_or(HashSet::new(), uses::variables),
             roles: code.map_or(Vec::new(), |t| uses::roles(path, t)),
             services: code.filter(|_| path.ends_with(".proto")).map_or(Vec::new(), uses::services),
+            doc: code.and_then(|t| unit::doc_summary(path, t)),
+            mentions: text
+                .filter(|_| ours && docs::is_document(path) && !docs::is_record(path))
+                .map_or(Vec::new(), docs::mentions),
         })
     })?;
     let facts = RepoFacts {
@@ -411,6 +436,7 @@ pub(crate) fn systems_of(tip: &Tip, unowned: &mut Tally) -> Vec<System> {
         found.remove(dir);
     }
 
+    let docs = documented(tip);
     let mut systems: Vec<System> = found
         .into_iter()
         .map(|(dir, f)| System {
@@ -423,8 +449,11 @@ pub(crate) fn systems_of(tip: &Tip, unowned: &mut Tally) -> Vec<System> {
             about: f.about.or_else(|| {
                 // `cart/src` is described by `cart/README.md`.
                 let above = dir.strip_suffix("/src").unwrap_or(dir);
-                let (path, text) = readmes.get(dir).or_else(|| readmes.get(above))?;
-                Some((unit::readme_summary(text)?, path.to_string()))
+                let readme = readmes.get(dir).or_else(|| readmes.get(above));
+                let said = |(path, text): &(&str, &str)| {
+                    Some((unit::readme_summary(text)?, path.to_string()))
+                };
+                readme.and_then(said).or_else(|| spoken(&docs, dir))
             }),
             evidence: f.evidence,
             programs: f.programs.into_iter().collect(),
@@ -467,6 +496,31 @@ pub(crate) fn systems_of(tip: &Tip, unowned: &mut Tally) -> Vec<System> {
     systems
 }
 
+/// What the code in each directory says it is, and in which file.
+pub(crate) fn documented(tip: &Tip) -> HashMap<&str, (&str, &str)> {
+    let mut out: HashMap<&str, (&str, &str)> = HashMap::new();
+    for e in &tip.entries {
+        if let Some(doc) = &e.doc {
+            let at = out.entry(parent(&e.path)).or_insert((doc, &e.path));
+            // A file that is there for this has the last word.
+            if matches!(file_name(&e.path), "doc.go" | "lib.rs" | "__init__.py") {
+                *at = (doc, &e.path);
+            }
+        }
+    }
+    out
+}
+
+/// In `dir`, or where the language puts the top of what `dir` is about.
+pub(crate) fn spoken(docs: &HashMap<&str, (&str, &str)>, dir: &str) -> Option<(String, String)> {
+    let name = file_name(dir).replace('-', "_");
+    let below =
+        |rest: &str| if dir.is_empty() { rest.to_string() } else { format!("{dir}/{rest}") };
+    let places = [dir.to_string(), below("src"), below(&name), below(&format!("src/{name}"))];
+    let (doc, path) = places.iter().find_map(|d| docs.get(d.as_str()))?;
+    Some((doc.to_string(), path.to_string()))
+}
+
 /// The crate directory, for a file Cargo builds a program from by convention.
 fn rust_program(path: &str) -> Option<&str> {
     let (dir, rest) = match path.strip_prefix("src/") {
@@ -498,6 +552,15 @@ impl Past {
 
     pub fn recent(&self, as_of: i64) -> usize {
         self.times.iter().filter(|t| **t > as_of - RECENT).count()
+    }
+
+    /// Commits by authors that `are`.
+    pub fn by(&self, are: impl Fn(&str) -> bool) -> usize {
+        self.authors.iter().filter(|(a, _)| are(a)).map(|(_, n)| n).sum()
+    }
+
+    pub fn after(&self, time: i64) -> usize {
+        self.times.iter().filter(|t| **t > time).count()
     }
 
     /// Those with the most commits.
@@ -537,6 +600,42 @@ fn is_bot(name: &str, email: &str) -> bool {
             .any(|b| name.contains(b))
 }
 
+/// Whether an author is a program that writes code when asked to. Its commits are changes like
+/// any other, but nobody can go and ask it.
+pub(crate) fn is_agent(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let first = name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+    matches!(first, "copilot" | "claude" | "codex" | "devin" | "cursoragent") && !name.contains(' ')
+        || matches!(name.as_str(), "cursor agent" | "claude code" | "devin ai" | "openai codex")
+}
+
+/// Whether the first line of a commit message says that the commit corrects something.
+fn is_fix(summary: &str) -> bool {
+    summary.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "fix"
+                | "fixes"
+                | "fixed"
+                | "fixing"
+                | "bug"
+                | "bugfix"
+                | "hotfix"
+                | "revert"
+                | "reverts"
+                | "reverted"
+                | "regression"
+                | "broken"
+                | "crash"
+                | "crashes"
+                | "panic"
+                | "race"
+                | "deadlock"
+                | "leak"
+        )
+    })
+}
+
 /// Who changed which files of trunk, and when. Merges are left out, as everywhere in cgraph, and
 /// automation counts for nothing: a dependency bot keeps no system alive.
 #[derive(Default)]
@@ -559,6 +658,8 @@ pub(crate) struct Change {
     pub author: u32,
     /// Index into `Log::paths`, sorted.
     pub files: Vec<u32>,
+    /// It says that it corrects something.
+    pub fix: bool,
 }
 
 impl Log {
@@ -616,17 +717,18 @@ fn log(repo: &Repository, trunk: Option<Oid>, before: Option<&Log>) -> Result<Lo
         let author = c.author();
         let name = String::from_utf8_lossy(author.name_bytes()).trim().to_string();
         let email = String::from_utf8_lossy(author.email_bytes()).to_lowercase();
+        let fix = is_fix(&String::from_utf8_lossy(c.summary_bytes().unwrap_or_default()));
         let mut paths = Vec::new();
         if c.parent_count() > 1 || out.boundary.contains(id) || is_bot(&name, &email) {
-            return Ok((*id, (time, name, paths)));
+            return Ok((*id, (time, name, fix, paths)));
         }
         let before = c.parents().next().map(|p| p.tree()).transpose()?;
         changed(repo, before.as_ref(), Some(&c.tree()?), &mut String::new(), &mut |path| {
             paths.push(path.to_string());
         })?;
-        Ok((*id, (time, name, paths)))
+        Ok((*id, (time, name, fix, paths)))
     })?;
-    let mut read: HashMap<Oid, (i64, String, Vec<String>)> = read.into_iter().collect();
+    let mut read: HashMap<Oid, (i64, String, bool, Vec<String>)> = read.into_iter().collect();
 
     let numbered = |list: &[String]| -> HashMap<String, u32> {
         list.iter().enumerate().map(|(i, text)| (text.clone(), i as u32)).collect()
@@ -643,9 +745,9 @@ fn log(repo: &Repository, trunk: Option<Oid>, before: Option<&Log>) -> Result<Lo
             out.changes.push((*change).clone());
             continue;
         }
-        let (time, name, touched) = match read.remove(&id) {
+        let (time, name, fix, touched) = match read.remove(&id) {
             Some(new) => new,
-            None => (quiet(&id).copied().unwrap_or_default(), String::new(), Vec::new()),
+            None => (quiet(&id).copied().unwrap_or_default(), String::new(), false, Vec::new()),
         };
         out.newest = out.newest.max(time);
         if touched.is_empty() {
@@ -654,7 +756,7 @@ fn log(repo: &Repository, trunk: Option<Oid>, before: Option<&Log>) -> Result<Lo
         }
         let mut files: Vec<u32> = touched.into_iter().map(|p| number(&mut paths, p)).collect();
         files.sort_unstable();
-        out.changes.push(Change { id, time, author: number(&mut authors, name), files });
+        out.changes.push(Change { id, time, author: number(&mut authors, name), files, fix });
     }
     let in_order = |known: HashMap<String, u32>| {
         let mut all: Vec<(String, u32)> = known.into_iter().collect();
@@ -734,6 +836,14 @@ mod tests {
             assert!(is_bot(name, email), "{name}");
         }
         assert!(!is_bot("Abbott Talbot", "abbott@example.com"));
+        assert!(is_agent("Copilot") && is_agent("copilot-swe-agent") && is_agent("Claude Code"));
+        assert!(!is_agent("Claude Monet") && !is_agent("Devin Smith"));
+    }
+
+    #[test]
+    fn fixes() {
+        assert!(is_fix("fix(cart): count twice") && is_fix("Revert \"Add prefix\""));
+        assert!(!is_fix("Add a prefix to debug names"));
     }
 
     #[test]

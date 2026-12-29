@@ -20,6 +20,7 @@ const live = {
   isStatic: false,
   overview: (halfLife) => get(`api/overview?half_life_days=${halfLife}`),
   map: () => get("api/map"),
+  brief: () => get("api/brief"),
   systems: (id) => get(`api/systems?${new URLSearchParams({ id })}`),
   hot: (o) => get(`api/hot?${new URLSearchParams(o)}`),
   detail: (id, halfLife) => get(`api/detail?${new URLSearchParams({ id, half_life_days: halfLife })}`),
@@ -74,6 +75,11 @@ const exported = {
   isStatic: true,
   overview: () => file("overview"),
   map: () => file("map"),
+  async brief() {
+    const brief = await file("brief");
+    if (!brief) throw new Error("The repositories were not there when this was exported, so it has no brief.");
+    return brief;
+  },
   async systems(id) {
     const at = (await file("systems-ids")).indexOf(id);
     if (at < 0) throw new Error(id ? "This export does not go that deep. A live server does." : "The repositories were not there when this was exported, so it has no systems.");

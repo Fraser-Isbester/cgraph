@@ -202,6 +202,12 @@ async function systems(base, name) {
   assert.equal(await page.locator("#boxes .wire").count(), 1, "index.js imports load.js");
   await page.keyboard.press("Escape");
   await box("cart").waitFor();
+  await page.getByRole("link", { name: "Where to start reading" }).click();
+  await page.getByRole("heading", { name: "Read in this order" }).waitFor();
+  assert.match(await page.locator("#page").innerText(), /cart\/main\.go\s+it starts here/);
+  await shot(page, `${name}-brief`);
+  await page.locator(".reading").getByRole("link", { name: "cart", exact: true }).click();
+  await page.locator("#panel").getByText("Keeps what somebody is about to buy.").waitFor();
   assert.deepEqual(page.problems, []);
   await page.close();
 }

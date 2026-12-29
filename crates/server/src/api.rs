@@ -6,6 +6,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use cgraph_core::graph::Direction;
+use cgraph_engine::atlas::Atlas;
 use cgraph_engine::model::{DAY, Model};
 use cgraph_engine::views::{HotQuery, Lens, Level};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/overview", get(overview))
         .route("/api/map", get(map))
         .route("/api/systems", get(systems))
+        .route("/api/brief", get(brief))
         .route("/api/hot", get(hot))
         .route("/api/detail", get(detail))
         .route("/api/source", get(source))
@@ -112,13 +114,25 @@ async fn map(State(app): Ctx, Query(p): Query<Params>) -> Reply {
 }
 
 async fn systems(State(app): Ctx, Query(p): Query<Params>) -> Reply {
+    from_atlas(app, move |atlas| {
+        let scope = Some(p.id.as_str()).filter(|id| !id.is_empty());
+        atlas.view(scope, p.all).map_err(Failure::NotFound)
+    })
+    .await
+}
+
+async fn brief(State(app): Ctx) -> Reply {
+    from_atlas(app, |atlas| Ok(atlas.brief())).await
+}
+
+/// The same as [`answer`], for what is read from the repositories and not from the index.
+async fn from_atlas<T: Serialize + Send + 'static>(
+    app: Arc<App>,
+    view: impl FnOnce(&Atlas) -> Result<T, Failure> + Send + 'static,
+) -> Reply {
     let (generation, atlas) = app.atlas().await;
     let atlas = atlas.map_err(|e| Failure::NotFound(anyhow::anyhow!(e)))?;
-    let work = move || {
-        let scope = Some(p.id.as_str()).filter(|id| !id.is_empty());
-        let view = atlas.view(scope, p.all).map_err(Failure::NotFound)?;
-        Ok(json(StatusCode::OK, &view))
-    };
+    let work = move || view(&atlas).map(|v| json(StatusCode::OK, &v));
     let mut response = tokio::task::spawn_blocking(work).await.map_err(|_| Failure::Internal)??;
     response.headers_mut().insert(GENERATION, generation.into());
     Ok(response)

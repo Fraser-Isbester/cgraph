@@ -143,6 +143,15 @@ pub enum Command {
         #[arg(long)]
         unresolved: bool,
     },
+    /// Say where to start: what to read first, what to be careful with, what not to believe
+    ///
+    /// Picks the systems that explain the most and the files in them to open, each with the reason;
+    /// the files most likely to need fixes, code that much relies on and nobody active knows, and
+    /// documents that mention what is gone. New, and its JSON may still change.
+    Brief {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+    },
     /// Show how systems fit together: who uses whom, and how that is known
     ///
     /// Reads imports, gRPC contracts, the addresses that services are configured with, and commits

@@ -330,7 +330,7 @@ fn by_path(path: &str) -> Option<Class> {
     if is_vendored(path) {
         return Some(Class::Vendored);
     }
-    if is_generated_name(name) {
+    if is_generated_name(name) || dirs(path).any(|d| d == "__generated__") {
         return Some(Class::Generated);
     }
     if is_pipeline(path) || is_makefile(path) {

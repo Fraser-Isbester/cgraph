@@ -53,13 +53,14 @@ pub fn export(model: &Model, out: &Path) -> Result<()> {
     }
     write("map.json", &model.map(MAP_NODES))?;
     // Without the repositories, the page says so and the rest of it still works.
-    let views = match Atlas::of_model(model, None) {
-        Ok(atlas) => atlas.views(MAX_VIEWS),
+    let (brief, views) = match Atlas::of_model(model, None) {
+        Ok(atlas) => (Some(atlas.brief()), atlas.views(MAX_VIEWS)),
         Err(e) => {
             eprintln!("systems are left out: {e:#}");
-            Vec::new()
+            (None, Vec::new())
         }
     };
+    write("brief.json", &brief)?;
     let scopes: Vec<&String> = views.iter().map(|(scope, _)| scope).collect();
     write("systems-ids.json", &scopes)?;
     for (i, shard) in views.chunks(SHARD).enumerate() {

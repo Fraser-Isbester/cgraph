@@ -12,10 +12,14 @@
 //! every token it reads.
 
 use crate::Target;
+use crate::render::Out;
 use anyhow::{Context, Result, bail};
 use cgraph_core::graph::{Direction, EdgeKind, NodeKind};
+use cgraph_engine::atlas::Atlas;
 use cgraph_engine::model::Model;
+use cgraph_engine::survey;
 use cgraph_engine::views::{DEFAULT_HALF_LIFE, HotQuery, Lens, Level};
+use cgraph_store::Oid;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -36,14 +40,15 @@ const UNSUPPORTED_VERSION: i32 = -32022;
 /// The tool list only changes with the binary.
 const LIST_TTL_MS: u64 = 3_600_000;
 
-const INSTRUCTIONS: &str = "cgraph knows this codebase's structure and its git history at \
-the level of functions and types. Call `orient` first in an unfamiliar repository, `impact` \
+const INSTRUCTIONS: &str = "cgraph knows this codebase's structure and its git history, from \
+whole systems down to functions and types. Call `orient` first in an unfamiliar repository, `map` \
+to see how its systems use each other, `runs` for what is deployed and from which code, `impact` \
 before changing something others may depend on, and `in_flight` to see whether another branch \
 is already changing it. Symbols are named `repo:path::Name`; the end of an id is enough when \
 it is unambiguous.";
 
 pub fn run(target: &Target, frozen: bool) -> Result<()> {
-    let mut server = Server { target, frozen, legacy: false, cached: None };
+    let mut server = Server { target, frozen, legacy: false, cached: None, atlas: None };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -64,6 +69,8 @@ struct Server<'a> {
     /// The client opened with `initialize`.
     legacy: bool,
     cached: Option<(i64, Model)>,
+    /// With the commits it was read at.
+    atlas: Option<(Vec<Option<Oid>>, Atlas)>,
 }
 
 fn error(id: Value, code: i32, message: &str) -> Value {
@@ -171,14 +178,44 @@ impl Server<'_> {
         Ok(&self.cached.as_ref().expect("just set").1)
     }
 
+    /// Needs no index, which can take minutes to make the first time.
+    fn atlas(&mut self) -> Result<&Atlas> {
+        let sources = self.target.sources()?;
+        let tips: Vec<_> = sources.iter().map(|s| s.tip().ok().flatten()).collect();
+        if self.atlas.as_ref().is_none_or(|(at, _)| *at != tips) {
+            self.atlas = Some((tips, Atlas::new(survey::read(&sources)?)));
+        }
+        Ok(&self.atlas.as_ref().expect("just set").1)
+    }
+
     fn call(&mut self, tool: &str, args: &Value) -> Result<String> {
+        let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or_default();
+        match tool {
+            "orient" => {
+                let brief = self.atlas()?.brief();
+                let mut said = Out::text(|out| out.brief(&brief))?;
+                if !self.target.is_empty() {
+                    said.push_str(&more(self.model()?)?);
+                }
+                return Ok(said);
+            }
+            "map" => {
+                let view =
+                    self.atlas()?.view(args.get("in").and_then(Value::as_str), flag("all"))?;
+                return Out::text(|out| out.map(&view, flag("why")));
+            }
+            "runs" => {
+                let wiring = &self.atlas()?.wiring;
+                return Out::text(|out| out.wiring(wiring, flag("all"), flag("why"), false));
+            }
+            _ => {}
+        }
         let m = self.model()?;
         let text = |key: &str| args.get(key).and_then(Value::as_str);
         let number = |key: &str, default: u64, max: u64| {
             args.get(key).and_then(Value::as_u64).unwrap_or(default).clamp(1, max)
         };
         match tool {
-            "orient" => orient(m),
             "hot" => hot(
                 m,
                 text("view").unwrap_or("dev"),
@@ -216,9 +253,33 @@ fn tools() -> Vec<Value> {
     vec![
         tool(
             "orient",
-            "Overview of the codebase: size, busiest directories, code that most else depends on, \
-             and external dependencies. Use when starting work in a repository you do not know.",
+            "Where to start: what this codebase is, the systems and files to read first and why, the \
+             files most likely to need fixes, code nobody active knows, and documents that are out \
+             of date. Use when starting work in a repository you do not know.",
             json!({}),
+            &[],
+        ),
+        tool(
+            "map",
+            "How the systems here use each other: imports, gRPC, configured addresses. With `in`, the \
+             same for the parts of one place. Use to find which system does something, and what is \
+             around it.",
+            json!({
+                "in": { "type": "string", "description": "`repository:directory`, as in the ids of `orient`" },
+                "why": { "type": "boolean", "description": "Say what each link rests on, with file and line" },
+                "all": { "type": "boolean", "description": "Include examples, tests and tools" },
+            }),
+            &[],
+        ),
+        tool(
+            "runs",
+            "Every Kubernetes, Helm, Compose and Terraform workload, the image it runs and the \
+             directory of the code inside, or why that is not known. Use to get from something \
+             deployed to its source, or back.",
+            json!({
+                "why": { "type": "boolean", "description": "Show each step, with file and line" },
+                "all": { "type": "boolean", "description": "Include examples, tests and tools" },
+            }),
             &[],
         ),
         tool(
@@ -271,35 +332,15 @@ fn quote(text: &str) -> String {
     format!("{clean:?}")
 }
 
-fn orient(m: &Model) -> Result<String> {
-    let o = m.overview(DEFAULT_HALF_LIFE);
-    let mut out = String::new();
-    for r in &o.generated_from {
+/// What only the index knows about the whole.
+fn more(m: &Model) -> Result<String> {
+    let mut out = String::from("\n");
+    for r in &m.overview(DEFAULT_HALF_LIFE).generated_from {
         writeln!(
             out,
-            "{}: trunk {}, {} commits, {} authors, {} commits in flight",
+            "{}: trunk {}, {} commits by {} authors, {} commits on branches that have not landed",
             r.name, r.trunk, r.commits_on_trunk, r.authors, r.commits_in_flight
         )?;
-    }
-    let kinds: Vec<String> = o.nodes.iter().map(|(k, n)| format!("{n} {k}")).collect();
-    writeln!(out, "contains: {}", kinds.join(", "))?;
-
-    let q = |lens, level, limit| HotQuery { lens, level, limit, ..HotQuery::default() };
-    writeln!(out, "\nbusiest directories (heat, commits):")?;
-    for r in m.hot(&q(Lens::Dev, Level::Directory, 8)) {
-        writeln!(out, "  {} ({:.1}, {})", r.id, r.dev, r.commits)?;
-    }
-    writeln!(out, "\nmost depended-on symbols (direct users):")?;
-    let mut central: Vec<(usize, u32)> = (0..m.graph.nodes.len() as u32)
-        .filter(|&n| {
-            let node = m.graph.node(n);
-            !node.qual.is_empty() && !node.vendored && !node.generated
-        })
-        .map(|n| (m.adjacency.neighbors(n, Direction::Dependents).len(), n))
-        .collect();
-    central.sort_by_key(|&(users, n)| (std::cmp::Reverse(users), n));
-    for (users, n) in central.into_iter().take(12).filter(|(users, _)| *users > 0) {
-        writeln!(out, "  {} ({users})", m.graph.node(n).id())?;
     }
     let direct: std::collections::BTreeSet<&str> = m
         .graph
@@ -312,7 +353,7 @@ fn orient(m: &Model) -> Result<String> {
         .collect();
     if !direct.is_empty() {
         let shown: Vec<&str> = direct.iter().take(40).copied().collect();
-        writeln!(out, "\ndirect dependencies ({}): {}", direct.len(), shown.join(", "))?;
+        writeln!(out, "direct dependencies ({}): {}", direct.len(), shown.join(", "))?;
     }
     Ok(out)
 }

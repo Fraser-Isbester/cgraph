@@ -151,11 +151,13 @@ pub fn readme_summary(text: &str) -> Option<String> {
     let mut fenced = false;
     let mut paragraph = String::new();
     for line in text.lines().take(120).chain([""]) {
+        let indented = line.starts_with("    ") || line.starts_with('\t');
         let line = line.trim();
         if line.starts_with("```") || line.starts_with("~~~") {
             fenced = !fenced;
         }
         let markup = fenced
+            || indented && paragraph.is_empty()
             || line.is_empty()
             || line.starts_with(['#', '<', '|', '=', '!', '`', '~', '>', '-', '*', '+', ':'])
                 && !line.starts_with("**")
@@ -309,6 +311,67 @@ fn first_sentence(text: &str) -> String {
     }
 }
 
+/// What the comment at the top of a file says about the package or program it is part of, for
+/// the files where the language has a place for that.
+pub fn doc_summary(path: &str, text: &str) -> Option<String> {
+    let name = file_name(path);
+    let said = match name.rsplit_once('.')?.1 {
+        "go" if !name.ends_with("_test.go") => go_doc(text)?,
+        "rs" if matches!(name, "lib.rs" | "main.rs" | "mod.rs") => {
+            let lines = text.lines().skip_while(|l| !l.starts_with("//!") && is_comment(l));
+            paragraph(lines.map_while(|l| l.strip_prefix("//!")))
+        }
+        "py" if matches!(name, "__init__.py" | "__main__.py" | "main.py" | "app.py") => {
+            python_doc(text)?
+        }
+        _ => return None,
+    };
+    let said = first_sentence(&strip_links(&said));
+    let lower = said.to_ascii_lowercase();
+    let legal = lower.contains("copyright") || lower.contains("licensed under");
+    (describes(&said) && !legal).then_some(said)
+}
+
+fn is_comment(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty() || line.starts_with("//") || line.starts_with('#')
+}
+
+/// Up to the first empty line.
+fn paragraph<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let lines = lines.map(str::trim).skip_while(|l| l.is_empty() || l.starts_with('#'));
+    lines.take_while(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// By convention it starts with "Package x" or "Command x", which tells it from a licence.
+fn go_doc(text: &str) -> Option<String> {
+    let at = if text.starts_with("package ") { 0 } else { text.find("\npackage ")? + 1 };
+    let above = &text[..at];
+    let doc = if above.trim_end().ends_with("*/") {
+        let open = above.rfind("/*")?;
+        paragraph(above[open + 2..].trim_end().trim_end_matches("*/").lines())
+    } else {
+        let lines: Vec<&str> = above.lines().collect();
+        let from = lines.iter().rposition(|l| !l.starts_with("//")).map_or(0, |i| i + 1);
+        paragraph(lines[from..].iter().map(|l| l.trim_start_matches('/')))
+    };
+    ["Package ", "Command ", "Binary ", "Program "]
+        .iter()
+        .any(|p| doc.starts_with(p))
+        .then_some(doc)
+}
+
+fn python_doc(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(line) = rest.lines().next().filter(|l| is_comment(l)) {
+        rest = rest[line.len()..].trim_start_matches('\r').strip_prefix('\n')?;
+    }
+    let rest = rest.strip_prefix(['r', 'R']).unwrap_or(rest);
+    let quote = ["\"\"\"", "'''"].into_iter().find(|q| rest.starts_with(q))?;
+    let inside = &rest[3..];
+    Some(paragraph(inside[..inside.find(quote)?].lines()))
+}
+
 /// The README that speaks for its directory.
 pub fn is_readme(path: &str) -> bool {
     matches!(
@@ -360,12 +423,35 @@ mod tests {
     }
 
     #[test]
+    fn docs_in_code() {
+        let go = "// Copyright 2024 X.\n\n// Package pay charges the cards of people. It\n// never refunds.\npackage pay\n";
+        assert_eq!(
+            doc_summary("pay/pay.go", go).as_deref(),
+            Some("Package pay charges the cards of people.")
+        );
+        assert_eq!(doc_summary("pay/pay.go", "// Copyright 2024 X Inc.\npackage pay\n"), None);
+        let go = "/*\nPackage pay charges cards.\n\nMore.\n*/\npackage pay\n";
+        assert_eq!(doc_summary("pay/doc.go", go).as_deref(), Some("Package pay charges cards."));
+        let rust = "// License.\n\n//! # Pay\n//!\n//! Charges cards, and\n//! refunds them.\n//!\n//! More.\n";
+        assert_eq!(
+            doc_summary("src/lib.rs", rust).as_deref(),
+            Some("Charges cards, and refunds them.")
+        );
+        assert_eq!(doc_summary("src/pay.rs", rust), None);
+        let python =
+            "#!/usr/bin/env python\n\n\"\"\"Charges some cards.\n\nMore.\n\"\"\"\nimport x\n";
+        assert_eq!(doc_summary("pay/__init__.py", python).as_deref(), Some("Charges some cards."));
+        assert_eq!(doc_summary("pay/__init__.py", "import x\n"), None);
+        assert_eq!(doc_summary("pay/__init__.py", ""), None);
+    }
+
+    #[test]
     fn summaries() {
         let text = "# Shop\n\n[![CI](x)](y)\n\n<p>hi</p>\n\nThe **cart** service keeps [carts](http://x) \
                     in Redis. It is\nwritten in C#.\n\n## Build\n";
         assert_eq!(readme_summary(text).as_deref(), Some("The cart service keeps carts in Redis."));
         assert_eq!(readme_summary("# Only a title\n"), None);
-        let text = "# Pay\n\nRun this to restore the dependencies:\n\n```\nmake\n```\n\nPay charges cards.\n";
+        let text = "# Pay\n\nRun this to restore the dependencies:\n\n```\nmake\n```\n\n    go mod vendor now\n\nPay charges cards.\n";
         assert_eq!(readme_summary(text).as_deref(), Some("Pay charges cards."));
         let text =
             "[Docs](a) &nbsp; • [Getting Started](b) • [Chat about it](c)\n\nPay charges cards.";

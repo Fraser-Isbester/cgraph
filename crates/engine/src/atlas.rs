@@ -4,6 +4,8 @@
 //! [`View`] gathers those links between as many boxes as fit on a screen: systems at the top,
 //! directories and files inside a system.
 
+pub mod brief;
+
 use crate::model::{DAY, Model};
 use crate::survey::{
     self, Activity, Ground, Kind, Log, Past, RepoFacts, Source, Survey, System, order,
@@ -13,6 +15,7 @@ use anyhow::{Result, bail};
 use cgraph_core::coupling;
 use cgraph_core::layers;
 use cgraph_lang::classify::{self, Class, file_name, parent};
+use cgraph_lang::docs::{self, Mention};
 use cgraph_lang::unit;
 use cgraph_lang::uses::{self, Index, Role};
 use rayon::prelude::*;
@@ -135,6 +138,8 @@ pub struct View {
     pub hidden: usize,
     /// Repositories in the index that could not be read.
     pub missing: Vec<String>,
+    /// The box to open first: the one that has nearly all of the code, if there is one.
+    pub main: Option<String>,
 }
 
 /// A file or directory.
@@ -168,6 +173,12 @@ struct Repo {
     by_path: HashMap<String, u32>,
     systems: HashMap<String, usize>,
     classes: BTreeMap<Class, usize>,
+    /// What directories are, in the words of what is in them, and the file that says so.
+    abouts: HashMap<String, (String, String)>,
+    /// With the paths they mention.
+    documents: Vec<(String, Vec<Mention>)>,
+    /// Every file and directory, whatever it is for.
+    present: HashSet<String>,
 }
 
 pub struct Atlas {
@@ -188,11 +199,7 @@ impl Atlas {
     pub fn of_model(model: &Model, before: Option<&Atlas>) -> Result<Atlas> {
         let (mut sources, mut missing) = (Vec::new(), Vec::new());
         for r in &model.repos {
-            let source = Source {
-                path: r.repo.location.clone().into(),
-                name: Some(r.repo.name.clone()),
-                trunk: r.repo.trunk_pinned.then(|| r.repo.trunk_name.clone()),
-            };
+            let source = Source::of(&r.repo);
             // An index can be moved, or shared, without what it was made from.
             match git2::Repository::open(&source.path) {
                 Ok(_) => sources.push(source),
@@ -240,8 +247,29 @@ impl Atlas {
             for e in &tip.entries {
                 *classes.entry(e.class).or_default() += 1;
             }
+            let mut present: HashSet<String> = HashSet::new();
+            for e in &tip.entries {
+                let mut at = e.path.as_str();
+                while !at.is_empty() && present.insert(at.to_string()) {
+                    at = parent(at);
+                }
+            }
+            let owned = |(doc, path): (&str, &str)| (doc.to_string(), path.to_string());
+            let mut abouts: HashMap<String, (String, String)> = survey::documented(tip)
+                .into_iter()
+                .map(|(dir, said)| (dir.to_string(), owned(said)))
+                .collect();
+            for e in tip.entries.iter().filter(|e| unit::is_readme(&e.path)) {
+                if let Some(said) = e.text.as_deref().and_then(unit::readme_summary) {
+                    abouts.insert(parent(&e.path).to_string(), (said, e.path.clone()));
+                }
+            }
+            let documents = tip.entries.iter().filter(|e| docs::is_document(&e.path));
             debug_assert_eq!(r, repos.len());
             repos.push(Repo {
+                abouts,
+                documents: documents.map(|e| (e.path.clone(), e.mentions.clone())).collect(),
+                present,
                 facts: tip.facts.clone(),
                 by_path: by_path.collect(),
                 files,
@@ -290,6 +318,10 @@ impl Atlas {
         let mut out = Vec::new();
         for (repo, log) in self.repos.iter().zip(&self.logs) {
             let of = |path: &str| {
+                // Raising the same dependency in two manifests connects nothing.
+                if classify::language(path).is_none() || unit::is_package_manifest(path) {
+                    return None;
+                }
                 let i = self.owner(repo, path)?;
                 (!self.survey.systems[i].support).then_some(i)
             };
@@ -738,7 +770,11 @@ impl Atlas {
                 holds: members.len(),
                 lines: members.iter().map(|s| s.lines).sum(),
                 languages: by_size(languages),
-                about: None,
+                about: self.repos[g.repo]
+                    .abouts
+                    .get(&g.dir)
+                    .cloned()
+                    .filter(|_| g.kind == BoxKind::Group),
                 // A commit that touches two of them counts twice; as a measure of how busy
                 // the group is, that is not wrong.
                 commits: members.iter().map(|s| s.commits).sum(),
@@ -815,7 +851,11 @@ impl Atlas {
             holds: g.units.len(),
             lines: g.units.iter().map(|u| units[*u].weight).sum(),
             languages: by_size(languages),
-            about: None,
+            about: self.repos[g.repo]
+                .abouts
+                .get(&g.dir)
+                .cloned()
+                .filter(|_| g.kind == BoxKind::Directory),
             commits: past.commits,
             recent_commits,
             authors: past.authors(),
@@ -855,6 +895,15 @@ impl Atlas {
             layer: 0,
         }
     }
+}
+
+/// With nearly everything in one system, the others say little about how it all works.
+fn main_box(nodes: &[Node]) -> Option<String> {
+    let total: usize = nodes.iter().map(|n| n.lines).sum();
+    let whole =
+        |n: &&Node| matches!(n.kind, BoxKind::Program | BoxKind::Package | BoxKind::Repository);
+    let main = nodes.iter().filter(whole).find(|n| n.lines * 100 > total * 85)?;
+    main.opens.clone()
 }
 
 fn by_size(counts: BTreeMap<&str, usize>) -> Vec<(String, usize)> {
@@ -1149,6 +1198,7 @@ impl Sketch {
             }
         });
         View {
+            main: main_box(&nodes),
             edges: edges.collect(),
             nodes,
             scope: None,

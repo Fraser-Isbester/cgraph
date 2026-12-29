@@ -58,6 +58,22 @@ impl Scratch {
     }
 
     pub fn commit_at(&self, parents: &[Oid], files: &Files, message: &str, time: i64) -> Oid {
+        self.write(parents, files, message, "Ada", time)
+    }
+
+    /// `after` is in seconds since the first possible commit.
+    pub fn commit_as(
+        &self,
+        parents: &[Oid],
+        files: &Files,
+        message: &str,
+        who: &str,
+        after: i64,
+    ) -> Oid {
+        self.write(parents, files, message, who, START + after)
+    }
+
+    fn write(&self, parents: &[Oid], files: &Files, message: &str, who: &str, time: i64) -> Oid {
         let mut index = git2::Index::new().unwrap();
         for (path, text) in files {
             let id = self.repo.blob(text.as_bytes()).unwrap();
@@ -80,7 +96,11 @@ impl Scratch {
                 .unwrap();
         }
         let tree = self.repo.find_tree(index.write_tree_to(&self.repo).unwrap()).unwrap();
-        let who = Signature::new("Ada", "ada@example.com", &Time::new(time, 0)).unwrap();
+        let who = {
+            let address = format!("{}@example.com", who.to_lowercase());
+            Signature::new(who, &address, &Time::new(time, 0))
+        }
+        .unwrap();
         let parents: Vec<_> = parents.iter().map(|p| self.repo.find_commit(*p).unwrap()).collect();
         let parents: Vec<_> = parents.iter().collect();
         self.repo.commit(None, &who, &who, message, &tree, &parents).unwrap()

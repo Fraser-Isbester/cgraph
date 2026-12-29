@@ -132,8 +132,8 @@ function route() {
   document.querySelectorAll("nav a").forEach((a) => {
     if (a.getAttribute("href") === `#/${name}`) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
-  const pages = { hot: hotPage, branches: branchesPage, flow: flowPage };
-  const page = state.indexing && !state.map.nodes.length && (pages[name] || name === "map") ? () => { $("page").replaceChildren(wait()); waiting(); } : pages[name];
+  const pages = { brief: briefPage, hot: hotPage, branches: branchesPage, flow: flowPage };
+  const page = state.indexing && !state.map.nodes.length && name !== "systems" && name !== "brief" && (pages[name] || name === "map") ? () => { $("page").replaceChildren(wait()); waiting(); } : pages[name];
   const onMap = name === "map" && !page;
   $("map").hidden = !onMap;
   $("systems").hidden = !!page || onMap;
@@ -173,8 +173,7 @@ async function systemsPage(asked, picked) {
     } finally { clearTimeout(slow); }
     if (seq !== viewSeq) return;
     // With nearly everything in one system, that is what to show first.
-    const main = !asked && whole(view);
-    if (main) return location.replace(place(main.opens));
+    if (!asked && view.main) return location.replace(place(view.main));
     const moved = drawn.scope !== scope, text = JSON.stringify(view);
     Object.assign(drawn, { scope, view, stale: false });
     // News that changes nothing here should not make the page blink.
@@ -185,12 +184,6 @@ async function systemsPage(asked, picked) {
   drawn.select(picked);
   const n = picked && drawn.view.nodes.find((n) => n.id === picked);
   if (n) systemPanel(n); else overviewPanel();
-}
-
-/** The system that has nearly all the code, if one does. */
-function whole(view) {
-  const total = view.nodes.reduce((s, n) => s + n.lines, 0);
-  return view.nodes.find((n) => n.opens && ["program", "package", "repository"].includes(n.kind) && n.lines > total * 0.85);
 }
 
 function drawSystems() {
@@ -278,6 +271,7 @@ function overviewPanel() {
     h("h2", {}, scope ? view.trail.at(-1)?.[1] ?? scope : files ? "What is here" : `${count(holds)} ${holds === 1 ? "system" : "systems"}`),
     quote(view.about),
     h("p", { class: "dim" }, `${short(total)} lines of code. Whatever uses something is above what it uses. Click a box for its links, double-click to look inside.`),
+    view.trail.length > 1 ? null : h("p", {}, h("a", { class: "button", href: "#/brief" }, "Where to start reading")),
     used.length ? section("Most depended on", pick(used.map(([n]) => n), (n) => `used by ${count(users.get(view.nodes.indexOf(n)).size)}`)) : null,
     busy.length ? section("Busiest in 90 days", pick(busy, (n) => `${count(n.recent_commits)} ${n.recent_commits === 1 ? "commit" : "commits"}`)) : null,
     fresh.length ? section("New", pick(fresh, (n) => `since ${day(n.first)}`)) : null,
@@ -530,6 +524,51 @@ function sourceSection(d) {
 // ---- pages ----
 
 const page = (...content) => $("page").replaceChildren(...content.flat().filter(Boolean));
+
+async function briefPage() {
+  const seq = ++viewSeq;
+  const slow = setTimeout(() => { if (seq === viewSeq) page(h("h1", {}, "Brief"), h("p", { class: "empty" }, "Reading what is in the repositories…")); }, 250);
+  let b;
+  try { b = await api.brief(); } catch (e) {
+    if (seq === viewSeq) page(h("h1", {}, "Brief"), failure(e));
+    return;
+  } finally { clearTimeout(slow); }
+  if (seq !== viewSeq) return;
+  const several = b.repositories > 1;
+  const inCode = new Set(state.map.nodes.map((n) => n.id));
+  // In one repository its name is noise.
+  const path = (id) => {
+    const text = several ? id : id.slice(id.indexOf(":") + 1) || id, bare = id.replace(/\/$/, "");
+    return inCode.has(bare) ? h("a", { class: "mono", href: linkTo(bare) }, text) : h("span", { class: "mono" }, text);
+  };
+  const row = (what, ...why) => h("li", {}, what, h("div", { class: "dim" }, why.filter(Boolean).join(", ")));
+  const table = (title, note, rows) => rows.length ? section(title, note ? h("p", { class: "dim" }, note) : null, h("ul", { class: "reasons" }, more(rows, 8, (r) => r))) : null;
+  const reads = (list) => h("ul", { class: "reads" }, list.map((r) => h("li", {}, path(r.id), h("span", { class: "dim" }, r.why))));
+  const mostly = b.languages.slice(0, 4).map((l) => l[0]).join(", ");
+  page(
+    h("h1", {}, several ? `${count(b.repositories)} repositories` : state.overview.generated_from[0]?.name ?? state.indexing?.name ?? "Brief"),
+    b.about ? h("p", { class: "lead" }, b.about[0], h("cite", {}, b.about[1])) : null,
+    h("p", { class: "dim" }, `${count(b.systems)} ${b.systems === 1 ? "system" : "systems"} and ${short(b.lines)} lines of code${mostly ? `, mostly ${mostly}` : ""}. Everything here is read from git, as of ${day(b.as_of)}.`),
+    h("section", {}, h("h2", {}, "Read in this order"), h("ol", { class: "reading" },
+      b.documents.length ? h("li", {}, h("h3", {}, "The documents about the whole"), reads(b.documents)) : null,
+      b.steps.map((s) => h("li", {},
+        h("h3", {}, h("a", { href: place(s.scope, s.id) }, s.name), h("span", { class: "dim" }, `${short(s.lines)} lines`)),
+        h("p", {}, sentence(s.why.join("; "))),
+        quote(s.about),
+        reads(s.read),
+        s.ask.length ? h("p", { class: "dim" }, `Ask ${s.ask.join(" or ")}`) : null)))),
+    table("Likely to need fixes next", "The most changed files, recent changes counting more.", b.careful.map((c) => row(path(c.id),
+      `${count(c.commits)} commits in 180 days`, c.fixes ? `${count(c.fixes)} of them ${c.fixes === 1 ? "a fix" : "fixes"}` : null, c.people === 1 ? "by 1 person" : `by ${count(c.people)} people`, c.users > 1 ? `${count(c.users)} files import it` : null))),
+    table("Relied on, and hardly known any more", "Nearly all commits are by people who have changed nothing in 180 days.", b.orphans.map((o) => row(path(`${o.id}/`),
+      `${count(o.users)} files elsewhere import it`, `last change ${day(o.last)}`, `by ${o.authors.join(", ")}`))),
+    table("Change together", "Nothing was found that links them.", b.entangled.map((e) => row([path(e.a), " and ", path(e.b)], `${count(e.commits)} commits`, `${e.percent}% of the rarer one's`))),
+    table("Documents likely to mislead", null, b.outdated.map((o) => row(path(o.id),
+      o.gone.length ? `mentions ${o.gone.slice(0, 3).map(([p, line]) => `${p} (line ${line})`).join(", ")}${o.gone.length > 3 ? ` and ${o.gone.length - 3} more` : ""}, gone since` : null,
+      o.behind ? `${count(o.behind)} commits to its code since it last changed, ${day(o.changed)}` : null))),
+    table("Not known", null, b.gaps.map((g) => h("li", {}, prose(sentence(g))))));
+}
+
+const sentence = (text) => `${text[0]?.toUpperCase() ?? ""}${text.slice(1)}.`;
 
 const hot = { lens: "dev", level: "symbol", q: "" };
 async function hotPage() {

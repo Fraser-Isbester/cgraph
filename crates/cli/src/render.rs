@@ -2,6 +2,7 @@
 
 use crate::args::date;
 use anyhow::Result;
+use cgraph_engine::atlas::brief::{Brief, Reading};
 use cgraph_engine::atlas::{BoxKind, Edge, LinkKind, View};
 use cgraph_engine::index::Report;
 use cgraph_engine::model::{DAY, Model};
@@ -10,12 +11,16 @@ use cgraph_engine::verify::Check;
 use cgraph_engine::views::*;
 use cgraph_engine::wiring::{Certainty, Link, Outcome, Wiring};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{IsTerminal, Write, stdout};
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _, stdout};
 
 pub struct Out {
     json: bool,
     color: bool,
+    /// Kept here instead of printed.
+    kept: Option<RefCell<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +75,9 @@ fn plural(n: usize, noun: &str) -> String {
         _ if noun.ends_with('h') => "es",
         _ => "s",
     };
+    if let Some(stem) = noun.strip_suffix('y').filter(|_| n != 1) {
+        return format!("{n} {stem}ies");
+    }
     format!("{n} {noun}{ending}")
 }
 
@@ -87,7 +95,14 @@ fn span(seconds: i64) -> String {
 impl Out {
     pub fn new(json: bool) -> Out {
         let color = stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        Out { json, color }
+        Out { json, color, kept: None }
+    }
+
+    /// What `say` would print, as plain text.
+    pub fn text(say: impl FnOnce(&Out) -> Result<()>) -> Result<String> {
+        let out = Out { json: false, color: false, kept: Some(RefCell::default()) };
+        say(&out)?;
+        Ok(out.kept.map(RefCell::into_inner).unwrap_or_default())
     }
 
     fn paint(&self, style: &str, text: &str) -> String {
@@ -100,7 +115,10 @@ impl Out {
     }
 
     fn line(&self, text: &str) -> Result<()> {
-        writeln!(stdout().lock(), "{text}")?;
+        match &self.kept {
+            Some(kept) => writeln!(kept.borrow_mut(), "{text}")?,
+            None => writeln!(stdout().lock(), "{text}")?,
+        }
         Ok(())
     }
 
@@ -122,16 +140,15 @@ impl Out {
                 Left => format!("{text}{pad}"),
             }
         };
-        let mut out = stdout().lock();
         let head: Vec<String> =
             columns.iter().enumerate().map(|(i, (name, _))| cell(i, name, DIM)).collect();
-        writeln!(out, "{}", head.join("  "))?;
+        let mut out = vec![head.join("  ")];
         for r in rows {
             let cells: Vec<String> =
                 r.iter().enumerate().map(|(i, (t, s))| cell(i, t, s)).collect();
-            writeln!(out, "{}", cells.join("  "))?;
+            out.push(cells.join("  "));
         }
-        Ok(())
+        self.line(&out.join("\n"))
     }
 
     pub fn survey(&self, s: &Survey, all: bool, limit: usize) -> Result<()> {
@@ -285,6 +302,13 @@ impl Out {
             ))?;
         }
         Ok(())
+    }
+
+    pub fn brief(&self, b: &Brief) -> Result<()> {
+        if self.json {
+            return self.print_json(b);
+        }
+        self.line(brief(b, |style, text| self.paint(style, text)).trim_end())
     }
 
     pub fn map(&self, v: &View, why: bool) -> Result<()> {
@@ -880,6 +904,144 @@ impl Out {
         }
         Ok(())
     }
+}
+
+/// The brief as text.
+fn brief(b: &Brief, paint: impl Fn(&str, &str) -> String) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let title = |text: &str| paint(BOLD, text);
+    let dim = |text: &str| paint(DIM, text);
+    let several = b.repositories > 1;
+    // In one repository its name is noise.
+    let place = |id: &str| {
+        let bare = id.split_once(':').filter(|(_, path)| !several && !path.is_empty());
+        safe(bare.map_or(id, |(_, path)| path))
+    };
+    let quote = |about: &Option<(String, String)>, indent: &str| {
+        about
+            .as_ref()
+            .map(|(said, at)| format!("{indent}{} {}", safe(said), dim(&format!("({})", safe(at)))))
+    };
+    let read = |r: &Reading| format!("     {}  {}", place(&r.id), dim(&r.why));
+
+    let languages: Vec<&str> = b.languages.iter().take(4).map(|(l, _)| l.as_str()).collect();
+    let across = if several {
+        format!(" in {}", plural(b.repositories, "repository"))
+    } else {
+        String::new()
+    };
+    out.push(format!(
+        "{}{across}, {} lines of code, mostly {}. As of {}.",
+        title(&plural(b.systems, "system")),
+        thousands(b.lines),
+        languages.join(", "),
+        date(b.as_of)
+    ));
+    out.extend(quote(&b.about, ""));
+
+    out.push(String::new());
+    out.push(title("Read in this order"));
+    let mut n = 0;
+    let mut number = || {
+        n += 1;
+        format!("{n:>2}.")
+    };
+    if !b.documents.is_empty() {
+        out.push(format!("{} The documents about the whole", number()));
+        out.extend(b.documents.iter().map(read));
+    }
+    for s in &b.steps {
+        let lines = dim(&format!("{} lines", thousands(s.lines)));
+        out.push(format!("{} {}  {lines}  {}", number(), title(&safe(&s.name)), s.why.join("; ")));
+        out.extend(quote(&s.about, "     "));
+        out.extend(s.read.iter().map(read));
+        if !s.ask.is_empty() {
+            out.push(dim(&format!("     ask {}", safe(&s.ask.join(" or ")))));
+        }
+    }
+
+    let mut section = |name: &str, note: &str, rows: Vec<String>| {
+        if !rows.is_empty() {
+            out.push(String::new());
+            out.push(format!("{}  {}", title(name), dim(note)));
+            out.extend(rows.into_iter().map(|r| format!("  {r}")));
+        }
+    };
+    let careful = b.careful.iter().map(|c| {
+        let mut why = vec![format!("{} in 180 days", plural(c.commits, "commit"))];
+        if c.fixes > 0 {
+            why.push(format!(
+                "{} of them {}",
+                c.fixes,
+                if c.fixes == 1 { "a fix" } else { "fixes" }
+            ));
+        }
+        why.push(if c.people == 1 {
+            "by 1 person".into()
+        } else {
+            format!("by {} people", c.people)
+        });
+        if c.users > 1 {
+            why.push(format!("{} files import it", c.users));
+        }
+        format!("{}  {}", place(&c.id), dim(&why.join(", ")))
+    });
+    section(
+        "Likely to need fixes next",
+        "most changed lately, recent changes counting more",
+        careful.collect(),
+    );
+    let orphans = b.orphans.iter().map(|o| {
+        let why = format!(
+            "{} files elsewhere import it, last change {}, by {}",
+            o.users,
+            date(o.last),
+            safe(&o.authors.join(", "))
+        );
+        format!("{}/  {}", place(&o.id), dim(&why))
+    });
+    section(
+        "Relied on, and hardly known any more",
+        "nearly all commits by people who changed nothing in 180 days",
+        orphans.collect(),
+    );
+    let entangled = b.entangled.iter().map(|e| {
+        let why = format!("{} commits, {}% of the rarer one's", e.commits, e.percent);
+        format!("{} and {}  {}", place(&e.a), place(&e.b), dim(&why))
+    });
+    section("Change together", "with nothing found that links them", entangled.collect());
+    let outdated = b.outdated.iter().map(|o| {
+        let mut why = Vec::new();
+        if !o.gone.is_empty() {
+            let list: Vec<String> =
+                o.gone.iter().take(3).map(|(p, l)| format!("{} (line {l})", safe(p))).collect();
+            let more = o.gone.len().saturating_sub(3);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            why.push(format!("mentions {}{more}, gone since", list.join(", ")));
+        }
+        if o.behind > 0 {
+            let since = o.changed.map(date).unwrap_or_default();
+            why.push(format!(
+                "{} to its code since it last changed, {since}",
+                plural(o.behind, "commit")
+            ));
+        }
+        format!("{}  {}", place(&o.id), dim(&why.join("; ")))
+    });
+    section("Documents likely to mislead", "", outdated.collect());
+    section("Not known", "", b.gaps.iter().map(|g| safe(g)).collect());
+    out.join("\n") + "\n"
+}
+
+/// 1.2k, 340k, 5.7M.
+fn thousands(n: usize) -> String {
+    let text = match n {
+        0..1_000 => return n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
+        10_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    };
+    text.replace(".0", "")
 }
 
 fn verb(kind: LinkKind) -> &'static str {
