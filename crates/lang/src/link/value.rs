@@ -240,7 +240,7 @@ impl Linker {
                 if called && let Some(n) = self.method(ty, name) {
                     return then(Thing::Named(n));
                 }
-                if let Some((at, what)) = self.field(ty, name, 0) {
+                if let Some((at, what)) = self.field(ty, name) {
                     return then(self.evaluate(*at, what, depth + 1)?);
                 }
                 match self.method(ty, name) {
@@ -260,7 +260,7 @@ impl Linker {
                 if let Some(found) = self.method(n, name) {
                     return then(Thing::Named(found));
                 }
-                if let Some((at, what)) = self.field(n, name, 0) {
+                if let Some((at, what)) = self.field(n, name) {
                     return then(self.evaluate(*at, what, depth + 1)?);
                 }
                 let node = self.graph.node(n);
@@ -323,17 +323,41 @@ impl Linker {
         thing
     }
 
-    fn field(&self, ty: NodeIx, name: &str, hops: u32) -> Option<&(Scope, String)> {
-        if hops > super::MAX_HOPS {
-            return None;
-        }
-        if let Some(found) = self.values.fields.get(&(ty, name.to_string())) {
-            return Some(found);
-        }
-        self.bases_of(ty).find_map(|base| self.field(base, name, hops + 1))
+    fn field(&self, ty: NodeIx, name: &str) -> Option<&(Scope, String)> {
+        self.upwards(ty, |t| self.values.fields.get(&(t, name.to_string())))
     }
 
-    pub(super) fn bases_of(&self, ty: NodeIx) -> impl Iterator<Item = NodeIx> {
+    /// The first answer from a type and then what it is based on. Each is asked once, however many
+    /// ways lead to it.
+    fn upwards<T>(&self, ty: NodeIx, ask: impl Fn(NodeIx) -> Option<T>) -> Option<T> {
+        let mut asked: Vec<NodeIx> = Vec::new();
+        let mut next = vec![ty];
+        while let Some(ty) = next.pop() {
+            if asked.contains(&ty) {
+                continue;
+            }
+            if let Some(found) = ask(ty) {
+                return Some(found);
+            }
+            asked.push(ty);
+            next.extend(self.bases_of(ty).iter().rev());
+        }
+        None
+    }
+
+    pub(super) fn bases_of(&self, ty: NodeIx) -> &[NodeIx] {
+        self.parents.get(&ty).map_or(&[], Vec::as_slice)
+    }
+
+    /// Call when `bases` is complete.
+    pub(super) fn find_parents(&mut self) {
+        let mut types: Vec<NodeIx> = self.bases.keys().copied().collect();
+        types.sort_unstable();
+        // None are known while looking, so the order makes no difference.
+        self.parents = types.into_iter().map(|ty| (ty, self.named_bases(ty).collect())).collect();
+    }
+
+    fn named_bases(&self, ty: NodeIx) -> impl Iterator<Item = NodeIx> {
         let known = self.bases.get(&ty);
         known.into_iter().flat_map(|(m, bases)| bases.iter().map(|b| (*m, b))).filter_map(
             move |(m, path)| {
@@ -347,13 +371,17 @@ impl Linker {
         )
     }
 
+    fn member(&self, ty: NodeIx, name: &str) -> Option<NodeIx> {
+        self.upwards(ty, |t| self.members.get(&(t, name.to_string())).copied())
+    }
+
     /// A method of a type, its own or inherited, wherever it is written.
     pub(super) fn method(&self, ty: NodeIx, name: &str) -> Option<NodeIx> {
-        self.member(ty, name, 0).or_else(|| self.elsewhere(ty, name))
+        self.member(ty, name).or_else(|| self.elsewhere(ty, name))
     }
 
     pub(super) fn inherited(&self, ty: NodeIx, name: &str) -> Option<NodeIx> {
-        self.bases_of(ty).find_map(|base| self.method(base, name))
+        self.bases_of(ty).iter().find_map(|&base| self.method(base, name))
     }
 
     /// What types have in common with what they implement: Go types with the interfaces whose
@@ -405,7 +433,7 @@ impl Linker {
             hops: u32,
         ) -> (Methods, bool) {
             let mut methods = own.get(&ty).cloned().unwrap_or_default();
-            let embedded: Vec<NodeIx> = this.bases_of(ty).collect();
+            let embedded: Vec<NodeIx> = this.bases_of(ty).to_vec();
             let mut whole = this.bases.get(&ty).is_none_or(|(_, b)| b.len() == embedded.len());
             if hops < 8 {
                 for base in embedded {

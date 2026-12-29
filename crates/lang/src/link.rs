@@ -206,7 +206,9 @@ pub fn link(
     linker.index_modules(&files, &projects);
     linker.adopt_go_methods(&files);
     linker.name_go_imports();
+    linker.find_globs();
     linker.note_values(&files);
+    linker.find_parents();
     linker.implement(&files);
     linker.resolve_all(&files);
     let mut graph = linker.graph;
@@ -249,6 +251,8 @@ struct Module {
     /// Go: imports without an alias, until `name_go_imports` can tell what they bind.
     unnamed: Vec<Import>,
     globs: Vec<Import>,
+    /// The modules that they lead to.
+    through: Vec<ModIx>,
     /// TypeScript: what `export *` passes on.
     exports: HashSet<String>,
 }
@@ -284,6 +288,8 @@ struct Linker {
     crate_members: HashMap<(usize, String, String), Option<NodeIx>>,
     /// Class to the names of its bases, with the namespace to resolve them in.
     bases: HashMap<NodeIx, (ModIx, Vec<String>)>,
+    /// The same, resolved.
+    parents: HashMap<NodeIx, Vec<NodeIx>>,
     /// `(repo, language, method)`, or `None` once a second definition is seen.
     methods: HashMap<(String, Language, String), Option<NodeIx>>,
     values: Values,
@@ -1081,23 +1087,40 @@ impl Linker {
         }
     }
 
-    /// A member of a type, searching base classes when the type itself lacks it.
-    fn member(&self, ty: NodeIx, name: &str, hops: u32) -> Option<NodeIx> {
-        if hops > MAX_HOPS {
+    /// Resolve a path starting from the names visible in a namespace. Globs come last, and each
+    /// module is asked once, however many of them lead to it.
+    fn lookup(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
+        let found = self.without_globs(m, parts, hops);
+        if found.is_some() || parts.is_empty() || self.modules[m].through.is_empty() {
+            return found;
+        }
+        if self.modules[m].language.is_some_and(Language::is_script) {
+            return self.modules[m].through.iter().find_map(|&t| self.exported(t, parts, hops + 1));
+        }
+        // Anchored paths say themselves where to look.
+        if matches!(parts[0], "crate" | "self" | "super") {
             return None;
         }
-        if let Some(&n) = self.members.get(&(ty, name.to_string())) {
-            return Some(n);
-        }
-        let (m, bases) = self.bases.get(&ty)?;
-        bases.iter().find_map(|b| match self.lookup(*m, &b.split('.').collect::<Vec<_>>(), 0)? {
-            Hit::Node(base) if base != ty => self.member(base, name, hops + 1),
-            _ => None,
-        })
+        self.beyond(m, |t| self.without_globs(t, parts, hops + 1))
     }
 
-    /// Resolve a path starting from the names visible in a namespace.
-    fn lookup(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
+    /// The first answer from the modules that the globs of `m` lead to, near ones first.
+    fn beyond<T>(&self, m: ModIx, ask: impl Fn(ModIx) -> Option<T>) -> Option<T> {
+        let mut asked: HashSet<ModIx> = HashSet::from([m]);
+        let mut next: Vec<ModIx> = self.modules[m].through.iter().rev().copied().collect();
+        while let Some(m) = next.pop() {
+            if !asked.insert(m) {
+                continue;
+            }
+            if let Some(found) = ask(m) {
+                return Some(found);
+            }
+            next.extend(self.modules[m].through.iter().rev());
+        }
+        None
+    }
+
+    fn without_globs(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
         if hops > MAX_HOPS {
             return None;
         }
@@ -1141,18 +1164,34 @@ impl Linker {
         {
             return Some(Hit::Node(self.descend(n, rest)));
         }
-        for glob in &module.globs {
-            if let Some(Hit::Module(target)) = self.follow(m, glob, &[], hops + 1)
-                && target != m
-                && let Some(hit) = match module.language.is_some_and(Language::is_script) {
-                    true => self.exported(target, parts, hops + 1),
-                    false => self.lookup(target, parts, hops + 1),
-                }
-            {
-                return Some(hit);
+        None
+    }
+
+    /// Where the globs of every module lead. What one brings in can be what the next one's path
+    /// begins with, so this goes on until nothing new turns up.
+    fn find_globs(&mut self) {
+        let with: Vec<ModIx> =
+            (0..self.modules.len()).filter(|&m| !self.modules[m].globs.is_empty()).collect();
+        for _ in 0..MAX_HOPS {
+            let lead = |&m: &ModIx| -> Vec<ModIx> {
+                let globs = self.modules[m].globs.iter();
+                globs
+                    .filter_map(|glob| match self.follow(m, glob, &[], 0)? {
+                        Hit::Module(target) => Some(target).filter(|&t| t != m),
+                        Hit::Node(_) => None,
+                    })
+                    .collect()
+            };
+            let found: Vec<Vec<ModIx>> = with.iter().map(lead).collect();
+            let mut changed = false;
+            for (&m, targets) in with.iter().zip(found) {
+                changed |= self.modules[m].through != targets;
+                self.modules[m].through = targets;
+            }
+            if !changed {
+                break;
             }
         }
-        None
     }
 
     /// `Type::member`; settles for the type when the member is not a symbol (a variant, an

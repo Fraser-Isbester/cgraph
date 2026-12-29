@@ -264,3 +264,46 @@ fn typescript_values() {
         ],
     );
 }
+
+#[test]
+fn tangled_types_and_modules_end() {
+    // Every class extends the two after it, around in a circle, and none has what is looked for.
+    let class = |i: usize| {
+        let (a, b) = ((i + 1) % 40, (i + 2) % 40);
+        format!("export interface C{i} extends C{a}, C{b} {{ own{i}(): C{a} }}\n")
+    };
+    let classes: String = (0..40).map(class).collect();
+    let mut files = vec![
+        ("r:types.ts".to_string(), classes),
+        ("r:main.ts".to_string(), "import { C0, missing } from './m0';\nexport function f(c: C0) { c.nothing(); c.own7().own9(); missing(); }\n".to_string()),
+    ];
+    for i in 0..40 {
+        let globs = (0..40).map(|j| format!("export * from './m{j}';\n")).collect::<String>();
+        files.push((
+            format!("r:m{i}.ts"),
+            globs + if i == 39 { "export * from './types';\n" } else { "" },
+        ));
+    }
+    files.push(("r:Cargo.toml".into(), "[package]\nname = \"x\"\n".into()));
+    let mods: String = (0..40).map(|i| format!("pub mod n{i};\n")).collect();
+    files.push(("r:src/lib.rs".into(), mods + "pub fn deep() {}\n"));
+    for i in 0..40 {
+        let globs: String = (0..40).map(|j| format!("use super::n{j}::*;\n")).collect();
+        let own = "use super::*;\npub fn go() { deep(); nowhere(); }\n";
+        files.push((format!("r:src/n{i}.rs"), globs + own));
+    }
+    files.push((
+        "r:odd.py".into(),
+        "class A(A.B): pass\nclass B(A.C): pass\nclass C(B, A): pass\ndef f(): A().far()\n".into(),
+    ));
+    let tree: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let g = graph(&tree);
+    has(
+        &g,
+        &[
+            "r:src/n3.rs::go -calls> r:src/lib.rs::deep",
+            "r:main.ts::f -calls> r:types.ts::C7.own7",
+            "r:main.ts::f -calls> r:types.ts::C9.own9",
+        ],
+    );
+}

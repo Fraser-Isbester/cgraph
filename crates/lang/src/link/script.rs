@@ -163,18 +163,17 @@ impl Linker {
     /// What `export * from` finds in `m`. That passes over what `m` keeps to itself, and over what
     /// it only imports.
     pub(super) fn exported(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
-        let module = &self.modules[m];
-        let says_what = !module.exports.is_empty() || !module.globs.is_empty();
         if hops > MAX_HOPS {
             return None;
         }
-        if !says_what || module.exports.contains(*parts.first()?) {
-            return self.lookup(m, parts, hops + 1);
-        }
-        module.globs.iter().find_map(|glob| match self.follow(m, glob, &[], hops + 1)? {
-            Hit::Module(target) if target != m => self.exported(target, parts, hops + 1),
-            _ => None,
-        })
+        let head = *parts.first()?;
+        let ask = |m: ModIx| {
+            let module = &self.modules[m];
+            let says_what = !module.exports.is_empty() || !module.globs.is_empty();
+            let has = !says_what || module.exports.contains(head);
+            has.then(|| self.without_globs(m, parts, hops + 1)).flatten()
+        };
+        ask(m).or_else(|| self.beyond(m, ask))
     }
 
     /// `@scope/name/path` and `name/path`, when some `package.json` lists the package.
