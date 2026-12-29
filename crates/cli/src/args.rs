@@ -43,6 +43,10 @@ pub enum Command {
         /// Start over from nothing
         #[arg(long)]
         rebuild: bool,
+        /// SCIP index of the repository, for links as a compiler sees them. Holds for each file
+        /// until it changes
+        #[arg(long, value_name = "FILE")]
+        scip: Vec<PathBuf>,
         /// Then prove the result equal to a rebuild
         #[arg(long)]
         verify: bool,
@@ -113,6 +117,61 @@ pub enum Command {
         /// Only pairs with no visible dependency between them
         #[arg(long)]
         hidden: bool,
+    },
+    /// List the systems in some repositories, and what else is in them
+    ///
+    /// Reads git directly, so nothing has to be indexed first. New, and its JSON may still change.
+    Systems {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+        /// Include examples, tests and tools
+        #[arg(long)]
+        all: bool,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Follow what runs back to the code it runs
+    ///
+    /// Reads Kubernetes, Helm, Kustomize, Compose and Terraform files, finds what builds each image, and
+    /// says where the trail ends when it does. New, and its JSON may still change.
+    Wiring {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+        /// Include examples, tests and tools
+        #[arg(long)]
+        all: bool,
+        /// Show how each link was made
+        #[arg(long)]
+        why: bool,
+        /// Only what could not be followed
+        #[arg(long)]
+        unresolved: bool,
+    },
+    /// Say where to start: what to read first, what to be careful with, what not to believe
+    ///
+    /// Picks the systems that explain the most and the files in them to open, each with the reason;
+    /// the files most likely to need fixes, code that much relies on and nobody active knows, and
+    /// documents that mention what is gone. New, and its JSON may still change.
+    Brief {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+    },
+    /// Show how systems fit together: who uses whom, and how that is known
+    ///
+    /// Reads imports, gRPC contracts, the addresses that services are configured with, and commits
+    /// that changed several systems. New, and its JSON may still change.
+    Map {
+        /// Repositories, or folders of them
+        paths: Vec<PathBuf>,
+        /// Look inside one place, written `repository:directory`
+        #[arg(long = "in", value_name = "PLACE")]
+        inside: Option<String>,
+        /// Include examples, tests and tools
+        #[arg(long)]
+        all: bool,
+        /// Show what each link rests on
+        #[arg(long)]
+        why: bool,
     },
     /// Check the index: its invariants, and that a rebuild gives the same result
     Verify {

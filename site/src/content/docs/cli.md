@@ -53,6 +53,10 @@ Commands:
   flow        How work reaches trunk
   reverts     Work that was undone, found by content
   coupling    Files that change together
+  systems     List the systems in some repositories, and what else is in them
+  wiring      Follow what runs back to the code it runs
+  brief       Say where to start: what to read first, what to be careful with, what not to believe
+  map         Show how systems fit together: who uses whom, and how that is known
   verify      Check the index: its invariants, and that a rebuild gives the same result
   serve       Browse the index in a web page
   export      Write the web page and its data as static files
@@ -99,6 +103,7 @@ Options:
       --json            Print JSON
       --rebuild         Start over from nothing
       --frozen          Answer from the index as it is, without catching up with git first
+      --scip <FILE>     SCIP index of the repository, for links as a compiler sees them. Holds for each file until it changes
       --verify          Then prove the result equal to a rebuild
   -h, --help            Print help
 ```
@@ -281,6 +286,158 @@ Options:
       --json           Print JSON
       --frozen         Answer from the index as it is, without catching up with git first
   -h, --help           Print help
+```
+
+## cgraph systems
+
+```text wrap
+List the systems in some repositories, and what else is in them
+
+Reads git directly, so nothing has to be indexed first. New, and its JSON may still change.
+
+Usage: cgraph systems [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --all
+          Include examples, tests and tools
+
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+  -n, --limit <LIMIT>
+          [default: 50]
+
+      --json
+          Print JSON
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## cgraph wiring
+
+```text wrap
+Follow what runs back to the code it runs
+
+Reads Kubernetes, Helm, Kustomize, Compose and Terraform files, finds what builds each image, and says where the trail ends when it does. New, and its JSON may still change.
+
+Usage: cgraph wiring [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --all
+          Include examples, tests and tools
+
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+      --why
+          Show how each link was made
+
+      --json
+          Print JSON
+
+      --unresolved
+          Only what could not be followed
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## cgraph brief
+
+```text wrap
+Say where to start: what to read first, what to be careful with, what not to believe
+
+Picks the systems that explain the most and the files in them to open, each with the reason; the files most likely to need fixes, code that much relies on and nobody active knows, and documents that mention what is gone. New, and its JSON may still change.
+
+Usage: cgraph brief [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+      --json
+          Print JSON
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## cgraph map
+
+```text wrap
+Show how systems fit together: who uses whom, and how that is known
+
+Reads imports, gRPC contracts, the addresses that services are configured with, and commits that changed several systems. New, and its JSON may still change.
+
+Usage: cgraph map [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...
+          Repositories, or folders of them
+
+Options:
+      --db <FILE|URL>
+          Index to use: a file, or a postgres:// URL. Defaults to one inside the repository's .git directory
+
+          [env: CGRAPH_DB]
+
+      --in <PLACE>
+          Look inside one place, written `repository:directory`
+
+      --all
+          Include examples, tests and tools
+
+  -C, --repo <DIR>
+          Act as if started in this directory
+
+      --json
+          Print JSON
+
+      --why
+          Show what each link rests on
+
+      --frozen
+          Answer from the index as it is, without catching up with git first
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## cgraph verify

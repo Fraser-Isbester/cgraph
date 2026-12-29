@@ -6,6 +6,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use cgraph_core::graph::Direction;
+use cgraph_engine::atlas::Atlas;
 use cgraph_engine::model::{DAY, Model};
 use cgraph_engine::views::{HotQuery, Lens, Level};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/overview", get(overview))
         .route("/api/map", get(map))
+        .route("/api/systems", get(systems))
+        .route("/api/places", get(places))
+        .route("/api/brief", get(brief))
         .route("/api/hot", get(hot))
         .route("/api/detail", get(detail))
         .route("/api/source", get(source))
@@ -48,6 +52,7 @@ struct Params {
     depth: Option<u32>,
     limit: Option<usize>,
     hidden: bool,
+    all: bool,
 }
 
 impl Params {
@@ -107,6 +112,35 @@ async fn overview(State(app): Ctx, Query(p): Query<Params>) -> Reply {
 
 async fn map(State(app): Ctx, Query(p): Query<Params>) -> Reply {
     answer(app, move |m| Ok(m.map(p.limit.unwrap_or(MAP_NODES).clamp(1, MAP_NODES)))).await
+}
+
+async fn systems(State(app): Ctx, Query(p): Query<Params>) -> Reply {
+    from_atlas(app, move |atlas| {
+        let scope = Some(p.id.as_str()).filter(|id| !id.is_empty());
+        atlas.view(scope, p.all).map_err(Failure::NotFound)
+    })
+    .await
+}
+
+async fn places(State(app): Ctx) -> Reply {
+    from_atlas(app, |atlas| Ok(atlas.places())).await
+}
+
+async fn brief(State(app): Ctx) -> Reply {
+    from_atlas(app, |atlas| Ok(atlas.brief())).await
+}
+
+/// The same as [`answer`], for what is read from the repositories and not from the index.
+async fn from_atlas<T: Serialize + Send + 'static>(
+    app: Arc<App>,
+    view: impl FnOnce(&Atlas) -> Result<T, Failure> + Send + 'static,
+) -> Reply {
+    let (generation, atlas) = app.atlas().await;
+    let atlas = atlas.map_err(|e| Failure::NotFound(anyhow::anyhow!(e)))?;
+    let work = move || view(&atlas).map(|v| json(StatusCode::OK, &v));
+    let mut response = tokio::task::spawn_blocking(work).await.map_err(|_| Failure::Internal)??;
+    response.headers_mut().insert(GENERATION, generation.into());
+    Ok(response)
 }
 
 async fn hot(State(app): Ctx, Query(p): Query<Params>) -> Reply {
@@ -190,5 +224,10 @@ async fn events(
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
     let ticks = WatchStream::new(app.tick.subscribe())
         .map(|t| Ok(Event::default().data(serde_json::to_string(&t).unwrap_or_default())));
-    Sse::new(ticks).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+    let first = app.first.is_some();
+    let indexing = WatchStream::new(app.indexing.subscribe()).filter(move |_| first).map(|t| {
+        let data = serde_json::to_string(&t).unwrap_or_default();
+        Ok(Event::default().event("indexing").data(data))
+    });
+    Sse::new(ticks.merge(indexing)).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }

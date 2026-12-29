@@ -65,7 +65,10 @@ fn classify(node: Node) -> Option<Class> {
     if !node.is_named() {
         let word = kind.starts_with(|c: char| c.is_ascii_alphabetic());
         // Strings that code is embedded in come in parts: `f"`, the text, and `"`.
-        let quote = node.parent().is_some_and(|p| p.kind() == "string") && kind.contains('"');
+        let quote =
+            node.parent().is_some_and(|p| p.kind() == "string") && kind.contains(['"', '\'']);
+        let quote = quote || kind == "`";
+        let word = word || kind == "#!";
         return match (word, quote) {
             (_, true) => Some(Class::String),
             (true, _) => Some(Class::Keyword),
@@ -85,14 +88,19 @@ fn classify(node: Node) -> Option<Class> {
         | "char_literal"
         | "raw_string_literal"
         | "interpreted_string_literal"
+        | "string_fragment"
+        | "escape_sequence"
+        | "regex"
         | "rune_literal" => Some(Class::String),
         "integer" | "float" | "integer_literal" | "float_literal" | "int_literal"
-        | "imaginary_literal" | "boolean_literal" | "true" | "false" | "none" | "nil" | "iota" => {
-            Some(Class::Literal)
-        }
-        "type_identifier" | "primitive_type" => Some(Class::Type),
-        "self" | "super" | "crate" | "mutable_specifier" => Some(Class::Keyword),
-        "identifier" | "field_identifier" => name(node),
+        | "imaginary_literal" | "boolean_literal" | "true" | "false" | "none" | "nil" | "iota"
+        | "number" | "null" | "undefined" => Some(Class::Literal),
+        "type_identifier" | "primitive_type" | "predefined_type" => Some(Class::Type),
+        "self" | "super" | "crate" | "mutable_specifier" | "this" => Some(Class::Keyword),
+        "identifier"
+        | "field_identifier"
+        | "property_identifier"
+        | "private_property_identifier" => name(node),
         _ => None,
     }
 }
@@ -107,17 +115,41 @@ fn name(node: Node) -> Option<Class> {
         | "method_declaration"
         | "function_signature_item"
         | "macro_definition"
+        | "generator_function_declaration"
+        | "method_definition"
+        | "method_signature"
+        | "abstract_method_signature"
+        | "function_signature"
             if is(parent, "name") =>
         {
             Some(Class::Function)
         }
         "class_definition" if is(parent, "name") => Some(Class::Type),
         "type" => Some(Class::Type),
+        // `const run = () => ..`
+        "variable_declarator" | "public_field_definition"
+            if ["name", "property"].iter().any(|f| is(parent, f)) =>
+        {
+            let value = parent.child_by_field_name("value")?;
+            matches!(value.kind(), "arrow_function" | "function_expression")
+                .then_some(Class::Function)
+        }
+        // `<Widget />`
+        "jsx_opening_element" | "jsx_closing_element" | "jsx_self_closing_element"
+            if is(parent, "name") =>
+        {
+            Some(Class::Type)
+        }
         "macro_invocation" if is(parent, "macro") => Some(Class::Function),
         "call" | "call_expression" if is(parent, "function") => Some(Class::Function),
+        "new_expression" if is(parent, "constructor") => Some(Class::Type),
         // The last part of `a.b.c()` or `a::b::c()`.
-        "attribute" | "selector_expression" | "field_expression" | "scoped_identifier"
-            if ["attribute", "field", "name"].iter().any(|f| is(parent, f)) =>
+        "attribute"
+        | "selector_expression"
+        | "field_expression"
+        | "scoped_identifier"
+        | "member_expression"
+            if ["attribute", "field", "name", "property"].iter().any(|f| is(parent, f)) =>
         {
             let call = parent.parent()?;
             let called = matches!(call.kind(), "call" | "call_expression")

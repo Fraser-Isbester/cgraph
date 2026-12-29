@@ -4,12 +4,14 @@ use crate::diff::{self, OutlineCache};
 use crate::git::{self, oid, raw};
 use anyhow::{Context, Result, bail};
 use cgraph_lang::manifest;
-use cgraph_lang::outline::EXTRACTOR_VERSION;
+use cgraph_lang::outline::{EXTRACTOR_VERSION, Outline};
+use cgraph_lang::scip;
 use cgraph_store::{File, Head, Oid, Publication, Repo, Store};
 use git2::{ObjectType, Repository, TreeWalkMode, TreeWalkResult};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Commits per transaction. A crash repeats at most this much work.
@@ -23,6 +25,8 @@ pub struct Options {
     pub trunk: Option<String>,
     /// Discard what is stored for this repository first.
     pub rebuild: bool,
+    /// SCIP indexes of the repository.
+    pub scip: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +42,10 @@ pub struct Report {
     /// Nothing had moved, so nothing was written.
     pub unchanged: bool,
     pub shallow: bool,
+    /// Files that a supplied index was made from as they are on trunk, and those that it knows in
+    /// another version or that trunk does not have.
+    pub named_files: usize,
+    pub strange_files: usize,
     pub elapsed: Duration,
 }
 
@@ -114,7 +122,12 @@ pub fn index(
         boundary: edge,
         heads,
     };
-    let (changed_files, removed_files) = snapshot(&repo, refs.trunk, &store.file_ids(at)?)?;
+    let (mut changed_files, removed_files) = snapshot(&repo, refs.trunk, &store.file_ids(at)?)?;
+    let (mut named_files, mut strange_files) = (0, 0);
+    for path in &options.scip {
+        let (named, strange) = names(&repo, refs.trunk, path, &mut changed_files)?;
+        (named_files, strange_files) = (named_files + named, strange_files + strange);
+    }
     let pruned: Vec<Oid> =
         store.commit_ids(at)?.into_keys().filter(|id| !reachable.contains(id)).collect();
 
@@ -135,6 +148,8 @@ pub fn index(
         removed_files: removed_files.len(),
         unchanged,
         shallow: !boundary.is_empty(),
+        named_files,
+        strange_files,
         elapsed: started.elapsed(),
     };
     if !unchanged {
@@ -216,20 +231,24 @@ fn append(
     progress: Progress,
 ) -> Result<()> {
     let cache = OutlineCache::default();
-    let mut done = 0;
+    let done = AtomicUsize::new(0);
     progress(0, fresh.len());
     for batch in fresh.chunks(BATCH) {
-        let commits =
-            with_repo(repo.path(), batch, |r, id| diff::commit(r, &cache, boundary, *id))?;
+        let commits = with_repo(repo.path(), batch, |r, id| {
+            let commit = diff::commit(r, &cache, boundary, *id);
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if done % 16 == 0 || done == fresh.len() {
+                progress(done, fresh.len());
+            }
+            commit
+        })?;
         store.append(name, &commits)?;
-        done += batch.len();
-        progress(done, fresh.len());
     }
     Ok(())
 }
 
 /// Parallel map with one repository handle per worker, which libgit2 requires.
-fn with_repo<T: Sync, U: Send>(
+pub(crate) fn with_repo<T: Sync, U: Send>(
     path: &Path,
     items: &[T],
     f: impl Fn(&Repository, &T) -> Result<U> + Sync,
@@ -311,6 +330,57 @@ fn snapshot(
     })?;
     let removed = stored.keys().filter(|p| !current.contains_key(*p)).cloned().collect();
     Ok((files, removed))
+}
+
+/// Put what a SCIP index says into the outlines of the files it was made from. Returns how many
+/// those are, and how many files it has that are not on trunk like that.
+fn names(
+    repo: &Repository,
+    trunk: Option<Oid>,
+    path: &Path,
+    files: &mut Vec<File>,
+) -> Result<(usize, usize)> {
+    let shown = path.display();
+    let bytes = std::fs::read(path).with_context(|| format!("reading {shown}"))?;
+    let index = scip::parse(&bytes).with_context(|| format!("{shown} is not a SCIP index"))?;
+    let trunk = trunk.context("there is no trunk that an index could belong to")?;
+    let tree = repo.find_commit(raw(trunk))?.tree()?;
+    let dir = index.directory(|p| tree.get_path(Path::new(p)).is_ok());
+    let own = index.own();
+    let documents: Vec<&scip::Document> = index.documents.iter().collect();
+    let read = with_repo(repo.path(), &documents, |repo, d| {
+        let path = scip::within(&dir, &d.path);
+        let tree = repo.find_commit(raw(trunk))?.tree()?;
+        let Ok(entry) = tree.get_path(Path::new(&path)) else { return Ok(None) };
+        let Ok(blob) = repo.find_blob(entry.id()) else { return Ok(None) };
+        let named = std::str::from_utf8(blob.content()).ok().and_then(|t| d.check(t, &own));
+        let outline = named.and_then(|names| {
+            Some(Outline { names: Some(names), ..diff::full_outline(&path, blob.content())? })
+        });
+        let manifest = manifest::is_manifest(&path);
+        let manifest = manifest.then(|| manifest::parse(&path, blob.content())).flatten();
+        Ok(outline.map(|o| File { path, blob: oid(entry.id()), outline: Some(o), manifest }))
+    })?;
+    let known: Vec<File> = read.into_iter().flatten().collect();
+    let count = known.len();
+    if count == 0 {
+        bail!(
+            "{shown} describes none of the files on trunk as they are now. Make it from a clean \
+             checkout of the commit that is being indexed"
+        );
+    }
+    let mut at: HashMap<String, usize> =
+        files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+    for file in known {
+        match at.get(&file.path) {
+            Some(&i) => files[i] = file,
+            None => {
+                at.insert(file.path.clone(), files.len());
+                files.push(file);
+            }
+        }
+    }
+    Ok((count, index.documents.len() - count))
 }
 
 /// Cheap check for whether [`index`] would find anything to do.

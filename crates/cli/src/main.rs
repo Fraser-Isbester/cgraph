@@ -5,9 +5,12 @@ mod render;
 use anyhow::{Context, Result, bail};
 use args::{Cli, Command, GraphFormat};
 use cgraph_core::graph::Direction;
+use cgraph_engine::atlas::Atlas;
 use cgraph_engine::index::{self, Options, Report};
 use cgraph_engine::model::Model;
-use cgraph_engine::{git, verify};
+use cgraph_engine::survey::Source;
+use cgraph_engine::survey::{self, Ground};
+use cgraph_engine::{git, verify, wiring};
 use cgraph_store::Store;
 use clap::Parser;
 use render::Out;
@@ -71,6 +74,23 @@ impl Target {
             .is_ok_and(|r| same(&git::default_store(&r), Path::new(&self.store)))
     }
 
+    /// The repositories themselves, for what is read from them and not from an index.
+    pub fn sources(&self) -> Result<Vec<Source>> {
+        if let Some(home) = &self.home {
+            return Ok(vec![Source { path: home.clone(), ..Source::default() }]);
+        }
+        let repos = cgraph_store::open_read_only(&self.store)?.repos()?;
+        Ok(repos.iter().map(Source::of).collect())
+    }
+
+    /// Whether nothing has been indexed here yet.
+    pub fn is_empty(&self) -> bool {
+        !Path::new(&self.store).exists()
+            || cgraph_store::open_read_only(&self.store)
+                .and_then(|mut s| s.repos())
+                .is_ok_and(|r| r.is_empty())
+    }
+
     pub fn refresh(&self) -> Result<()> {
         if let Some(home) = &self.home
             && !Path::new(&self.store).exists()
@@ -129,6 +149,10 @@ fn progress(done: usize, total: usize) {
     let _ = std::io::stderr().flush();
 }
 
+fn ground(paths: &[PathBuf]) -> Result<Ground> {
+    survey::read(&survey::sources(paths)?)
+}
+
 fn run(cli: Cli) -> Result<bool> {
     // For real, as `git -C` does, so that every relative path on the command line agrees.
     if let Some(dir) = &cli.repo {
@@ -136,7 +160,7 @@ fn run(cli: Cli) -> Result<bool> {
     }
     let here = PathBuf::from(".");
     let out = Out::new(cli.json);
-    if let Command::Index { paths, name, trunk, rebuild, verify } = cli.command {
+    if let Command::Index { paths, name, trunk, rebuild, scip, verify } = cli.command {
         let paths = if paths.is_empty() { vec![here] } else { paths };
         if paths.len() > 1 && cli.db.is_none() {
             bail!("several repositories need a shared index: add --db <file>");
@@ -144,9 +168,12 @@ fn run(cli: Cli) -> Result<bool> {
         if paths.len() > 1 && name.is_some() {
             bail!("--name applies to one repository at a time");
         }
+        if paths.len() > 1 && !scip.is_empty() {
+            bail!("--scip applies to one repository at a time");
+        }
         let target = Target::resolve(cli.db.as_deref(), &paths[0])?;
         let mut store = cgraph_store::open(&target.store)?;
-        let options = Options { name, trunk, rebuild };
+        let options = Options { name, trunk, rebuild, scip };
         let reports: Vec<Report> = paths
             .iter()
             .map(|p| {
@@ -161,10 +188,39 @@ fn run(cli: Cli) -> Result<bool> {
         return if verify { checks(store.as_mut(), true, &out) } else { Ok(true) };
     }
 
+    if let Command::Systems { paths, all, limit } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.survey(&survey::survey(&ground(&paths)?), all, limit)?;
+        return Ok(true);
+    }
+
+    if let Command::Wiring { paths, all, why, unresolved } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.wiring(&wiring::wiring(&ground(&paths)?), all, why, unresolved)?;
+        return Ok(true);
+    }
+
+    if let Command::Brief { paths } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.brief(&Atlas::new(ground(&paths)?).brief())?;
+        return Ok(true);
+    }
+    if let Command::Map { paths, inside, all, why } = cli.command {
+        let paths = if paths.is_empty() { vec![here] } else { paths };
+        out.map(&Atlas::new(ground(&paths)?).view(inside.as_deref(), all)?, why)?;
+        return Ok(true);
+    }
+
     let target = Target::resolve(cli.db.as_deref(), &here)?;
     let model = || target.model(cli.frozen);
     match cli.command {
-        Command::Index { .. } => unreachable!("handled above"),
+        Command::Index { .. }
+        | Command::Systems { .. }
+        | Command::Wiring { .. }
+        | Command::Brief { .. }
+        | Command::Map { .. } => {
+            unreachable!("handled above")
+        }
         Command::Hot { view, level, limit, half_life, as_of, filter, all } => {
             let query = cgraph_engine::views::HotQuery {
                 lens: view.into(),
@@ -204,7 +260,11 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Mcp => mcp::run(&target, cli.frozen)?,
         #[cfg(feature = "serve")]
         Command::Serve { host, port, allow_host, no_watch } => {
-            if !cli.frozen {
+            // Nobody should have to wait minutes for a page that can already show something.
+            let first = target.home.clone().filter(|_| !cli.frozen && target.is_empty());
+            if first.is_some() {
+                cgraph_store::open(&target.store)?;
+            } else if !cli.frozen {
                 target.refresh()?;
             }
             if !host.is_loopback() {
@@ -219,6 +279,7 @@ fn run(cli: Cli) -> Result<bool> {
                 allowed_hosts: allow_host,
                 watch: !no_watch && !cli.frozen,
                 poll: std::time::Duration::from_secs(2),
+                first,
             };
             cgraph_server::serve(config, |addr| println!("cgraph is at http://{addr}"))?;
         }

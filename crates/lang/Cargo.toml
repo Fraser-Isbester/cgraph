@@ -11,11 +11,14 @@ repository.workspace = true
 cgraph-core.workspace = true
 blake3 = "1.8"
 serde.workspace = true
+serde_json.workspace = true
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 tree-sitter = "0.27"
 tree-sitter-go = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+saphyr-parser = "0.5"
 
 [lints]
 workspace = true

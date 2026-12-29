@@ -10,15 +10,17 @@
 </head>
 <body>
   <header>
-    <a class="brand" href="#/map"><img src="icon.svg" alt="" width="22" height="22">cgraph</a>
+    <a class="brand" href="#/systems"><img src="icon.svg" alt="" width="22" height="22">cgraph</a>
     <nav aria-label="Views">
-      <a href="#/map">Map</a>
+      <a href="#/systems">Systems</a>
+      <a href="#/brief">Brief</a>
+      <a href="#/map">Code</a>
       <a href="#/hot">Hot</a>
       <a href="#/branches">Branches</a>
       <a href="#/flow">Flow</a>
     </nav>
     <div class="search">
-      <input id="search" type="search" placeholder="Find a symbol or file" aria-label="Find a symbol or file" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="found">
+      <input id="search" type="search" placeholder="Find a system, file or symbol" aria-label="Find a system, file or symbol" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="found">
       <kbd>/</kbd>
       <ul id="found" role="listbox" hidden></ul>
     </div>
@@ -33,6 +35,12 @@
       <div id="legend"></div>
       <div id="time"></div>
       <div id="tip" hidden></div>
+    </section>
+    <section id="systems" aria-label="Systems" hidden>
+      <div id="trail"></div>
+      <div id="boxes"></div>
+      <div id="keys"></div>
+      <div id="hint" class="tip" hidden></div>
     </section>
     <section id="page" hidden></section>
     <div id="grip" role="separator" aria-orientation="vertical" aria-label="Width of the details" tabindex="0" title="Drag to resize, double-click to reset"></div>

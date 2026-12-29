@@ -40,17 +40,22 @@ fn site_with(also: impl FnOnce(&mut dyn cgraph_store::Store)) -> Site {
     also(writer.as_mut());
     drop(writer);
 
+    let addr = serve(&store, None);
+    Site { scratch, addr, store }
+}
+
+fn serve(store: &str, first: Option<std::path::PathBuf>) -> SocketAddr {
     let config = Config {
-        store: store.clone(),
+        store: store.to_string(),
         addr: "127.0.0.1:0".parse().unwrap(),
         allowed_hosts: vec!["code.example".into()],
         watch: true,
         poll: Duration::from_millis(50),
+        first,
     };
     let (send, bound) = std::sync::mpsc::channel();
     std::thread::spawn(move || cgraph_server::serve(config, |a| send.send(a).unwrap()).unwrap());
-    let addr = bound.recv_timeout(Duration::from_secs(20)).unwrap();
-    Site { scratch, addr, store }
+    bound.recv_timeout(Duration::from_secs(20)).unwrap()
 }
 
 struct Reply {
@@ -88,9 +93,12 @@ impl Site {
     }
 }
 
-const ROUTES: [&str; 12] = [
+const ROUTES: [&str; 15] = [
     "/api/overview",
     "/api/map",
+    "/api/systems",
+    "/api/places",
+    "/api/brief",
     "/api/hot",
     "/api/hot?lens=risk&level=dir&limit=3",
     "/api/detail?id=repo:lib.py::helper",
@@ -119,6 +127,27 @@ fn every_route_answers_and_says_what_it_should() {
     assert_eq!(site.get("/api/hot?lens=sideways").status, 400);
     assert_eq!(site.get("/nothing").status, 404);
     assert_eq!(site.get("/../Cargo.toml").status, 404);
+}
+
+#[test]
+fn systems_are_there_before_the_index_is() {
+    let s = Scratch::new();
+    s.branch("trunk", s.commit(&[], &files("pass"), "start"));
+    let store = s.dir.path().join("index.db").to_str().unwrap().to_string();
+    cgraph_store::open(&store).unwrap();
+    let site = Site { addr: serve(&store, Some(s.path().to_path_buf())), scratch: s, store };
+    let top = site.json("/api/systems");
+    assert_eq!(top["nodes"][0]["name"], "repo");
+    assert_eq!(site.get("/api/systems?id=repo:nowhere").status, 404);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while site.json("/api/overview")["generated_from"].as_array().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "never indexed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let inside = site.json("/api/systems?id=repo:.");
+    let link = &inside["edges"][0];
+    let name = |end: &str| &inside["nodes"][link[end].as_u64().unwrap() as usize]["name"];
+    assert_eq!((name("from"), name("to")), (&"app.py".into(), &"lib.py".into()));
 }
 
 /// The promise is "no writes over HTTP", so check every verb and compare the store after.
@@ -246,6 +275,11 @@ fn an_export_is_complete_and_leaves_nothing_behind() {
     // Every change is on the map, however many symbols shared its commit.
     let map = read("map.json");
     assert!(map["events"].as_array().unwrap().iter().all(|e| e[2].as_i64().unwrap() > 0));
+
+    for (i, id) in read("systems-ids.json").as_array().unwrap().iter().enumerate() {
+        let shard = read(&format!("systems-{}.json", i / 40));
+        assert!(shard[id.as_str().unwrap()]["nodes"].is_array(), "{id}");
+    }
 
     std::fs::write(out.join("data/detail-mine.json"), "kept").unwrap();
     s.branch("trunk", s.commit(&[root], &files("pass"), "fewer"));

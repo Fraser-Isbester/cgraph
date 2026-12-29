@@ -38,16 +38,19 @@ cargo install --locked --git https://github.com/Fraser-Isbester/cgraph cgraph
 Inside a repository:
 
 ```sh
+cgraph brief          # where to start, if the code is new to you
 cgraph hot            # what is being worked on
-cgraph serve          # the same, as a map: http://127.0.0.1:7420
+cgraph serve          # all of it, as a page: http://127.0.0.1:7420
 ```
+
+With several unfamiliar repositories, begin with [Find your way around](../orient/).
 
 There is no setup step. The first command builds the index and later ones bring it up to date
 with whatever you have fetched or committed. The index lives in `.git/cgraph/`, so it never shows
 up in your working tree, and deleting it loses nothing.
 
-Python, Go and Rust are read down to functions, methods and types. Files in other languages count
-as whole files.
+Python, Go, Rust, TypeScript and JavaScript are read down to functions, methods and types. Files in
+other languages count as whole files.
 
 ## Query one symbol
 
@@ -60,6 +63,21 @@ cgraph flow                    # how long work takes to reach trunk
 
 A name can be the end of an id, as long as only one thing matches. Full ids look like
 `repo:path/to/file.py::Class.method`.
+
+## Links from a compiler
+
+cgraph works out who calls whom from the source alone, which finds seven to nine in ten of the methods
+used. If you have a [SCIP](https://github.com/scip-code/scip) index, which `scip-go`,
+`scip-typescript`, `scip-python` and `rust-analyzer scip` write, hand it over and get the rest:
+
+```sh
+scip-go                              # in a clean checkout of trunk
+cgraph index --scip index.scip
+```
+
+What the index says about a file is used until that file changes. A file that is no longer as the index
+describes it is left out and counted, so an old index costs completeness and never correctness.
+`--rebuild` forgets it, so pass it again then.
 
 ## Trunk branch
 

@@ -17,6 +17,13 @@ CGRAPH_TEST_POSTGRES=postgres://… cargo test -p cgraph-store --features postgr
 (cd e2e && npm ci && node smoke.mjs)
 ```
 
+Two claims in the design notes come from public repositories. To measure again:
+
+```sh
+cargo run --release -p cgraph-lang --example links -- <checkout> <index.scip>   # links against a compiler's
+python3 bench/fixes.py <clone>...                                              # which ranking finds fixes
+```
+
 The site is in `site`. `cli.md` is generated, so run `npm run cli` after changing an option:
 
 ```sh

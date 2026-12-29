@@ -79,9 +79,43 @@ fn rust() {
 }
 
 #[test]
+fn typescript() {
+    let source = "// Go.\nexport async function go(x: string): Promise<void> {\n  const f = () => this.a.b(`é ${x} z`, 'q', 1, null);\n  return new Map() ?? /re/;\n}\nconst el = <Box id=\"a\">hi</Box>;\n";
+    let got = classes(Language::Tsx, source);
+    for part in [
+        "C:// Go.",
+        "K:export",
+        "K:async",
+        "K:function",
+        "F:go",
+        "T:string",
+        "T:Promise",
+        "K:const",
+        "F:f",
+        "K:this",
+        "F:b",
+        "S:`é ",
+        "S: z`",
+        "S:'q'",
+        "L:1",
+        "L:null",
+        "K:return",
+        "K:new",
+        "T:Map",
+        "S:/re/",
+        "T:Box",
+        "S:\"a\"",
+    ] {
+        assert!(got.contains(&part.to_string()), "{part} in {got:?}");
+    }
+}
+
+#[test]
 fn broken_and_empty_text_is_covered_too() {
     for source in ["", "\n", "def (((", "f'{", "x = 'é"] {
-        for language in [Language::Python, Language::Go, Language::Rust] {
+        for language in
+            [Language::Python, Language::Go, Language::Rust, Language::TypeScript, Language::Tsx]
+        {
             classes(language, source);
         }
     }

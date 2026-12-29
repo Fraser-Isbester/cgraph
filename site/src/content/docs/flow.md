@@ -14,7 +14,7 @@ nothing to measure, so it is left out and not counted as zero.
 
 Because of that, cycle time always comes with its **coverage**: the share of arrivals it is based
 on. A team that squashes and deletes branches will see a low number there, and should not lean on
-the median. cgraph could ask the forge, and does not: git is the only source. To raise coverage, keep merged branches
+the median; below 2% none is given. cgraph could ask the forge, and does not: git is the only source. To raise coverage, keep merged branches
 until the next fetch without `--prune`, or merge with merge commits.
 
 Time spent before the first commit is not in here, because git has no record of it.

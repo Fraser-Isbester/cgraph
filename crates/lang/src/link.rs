@@ -7,12 +7,17 @@
 //! Better sources can be added through [`EdgeProvider`]. Their edges are joined with
 //! [`EdgeSet::union`], which can strengthen what is here but never remove it.
 
+mod script;
+mod value;
+
 use crate::manifest::{Ecosystem, Manifest};
-use crate::outline::{Import, Language, Outline, RefKind};
+use crate::outline::{Import, Language, Outline, Ref, RefKind};
 use crate::stdlib;
 use cgraph_core::graph::{EdgeKind, EdgeSet, NodeIx, NodeKind, Provenance};
+use script::{Scripts, family};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use value::{Scope, Values};
 
 /// One file at the tip of trunk.
 #[derive(Clone, Debug)]
@@ -94,7 +99,8 @@ impl CodeGraph {
             .enumerate()
             .take_while(|(_, n)| n.repo == repo && n.path == path)
             .filter(|(_, n)| n.start <= line && line <= n.end)
-            .min_by_key(|(_, n)| n.end - n.start)
+            // A symbol that takes up the whole file is still inside it.
+            .min_by_key(|(i, n)| (n.end - n.start, std::cmp::Reverse(*i)))
             .map(|(i, _)| file + i as u32)
     }
 
@@ -175,6 +181,11 @@ pub trait EdgeProvider {
     /// Edges between nodes of `graph`. Implementations may add external nodes, and should
     /// tag what they return with [`Provenance::Index`].
     fn edges(&self, graph: &mut CodeGraph) -> EdgeSet;
+
+    /// Whether it has everything that this file mentions, which leaves nothing to guess.
+    fn knows(&self, _repo: &str, _path: &str) -> bool {
+        false
+    }
 }
 
 /// Build the graph of everything in `files`.
@@ -195,10 +206,21 @@ pub fn link(
     linker.index_modules(&files, &projects);
     linker.adopt_go_methods(&files);
     linker.name_go_imports();
+    linker.find_globs();
+    linker.note_values(&files);
+    linker.find_parents();
+    linker.implement(&files);
     linker.resolve_all(&files);
     let mut graph = linker.graph;
     for p in providers {
         let edges = p.edges(&mut graph);
+        let mut known: HashMap<(&str, &str), bool> = HashMap::new();
+        let nodes = &graph.nodes;
+        graph.edges.retain(|from, _, kind, evidence| {
+            let n = &nodes[from as usize];
+            let guess = evidence.provenance == Provenance::Inferred && kind == EdgeKind::Calls;
+            !guess || !*known.entry((&n.repo, &n.path)).or_insert_with(|| p.knows(&n.repo, &n.path))
+        });
         graph.edges.union(&edges);
     }
     graph
@@ -224,9 +246,15 @@ struct Module {
     root: String,
     names: HashMap<String, NodeIx>,
     imports: HashMap<String, Import>,
+    /// Rust: names imported twice, once for each kind of thing that they are.
+    rivals: HashMap<String, Import>,
     /// Go: imports without an alias, until `name_go_imports` can tell what they bind.
     unnamed: Vec<Import>,
     globs: Vec<Import>,
+    /// The modules that they lead to.
+    through: Vec<ModIx>,
+    /// TypeScript: what `export *` passes on.
+    exports: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -260,8 +288,14 @@ struct Linker {
     crate_members: HashMap<(usize, String, String), Option<NodeIx>>,
     /// Class to the names of its bases, with the namespace to resolve them in.
     bases: HashMap<NodeIx, (ModIx, Vec<String>)>,
+    /// The same, resolved.
+    parents: HashMap<NodeIx, Vec<NodeIx>>,
     /// `(repo, language, method)`, or `None` once a second definition is seen.
     methods: HashMap<(String, Language, String), Option<NodeIx>>,
+    values: Values,
+    scripts: Scripts,
+    /// TypeScript: values, and the types of the same name.
+    twins: HashMap<NodeIx, NodeIx>,
     known_go_modules: BTreeSet<String>,
 }
 
@@ -413,6 +447,7 @@ impl Linker {
             .iter()
             .filter_map(|p| p.manifest.provides.clone().map(|n| (p.manifest.ecosystem, n)))
             .collect();
+        let npm = script::named_packages(projects);
         for p in projects {
             let eco = p.manifest.ecosystem;
             if self.is_vendored(&p.repo, &p.path) && !p.path.ends_with("vendor/modules.txt") {
@@ -432,7 +467,10 @@ impl Linker {
                 {
                     package.name.clone_from(real);
                 }
-                if provided.contains(&(eco, eco.normalize(&package.name))) {
+                if provided.contains(&(eco, eco.normalize(&package.name)))
+                    || eco == Ecosystem::Npm
+                        && !npm.contains(&(p.repo.clone(), package.name.clone()))
+                {
                     continue;
                 }
                 if eco == Ecosystem::Go {
@@ -476,9 +514,10 @@ impl Linker {
                     self.crate_home.push((p.repo.clone(), dir.to_string()));
                     self.crates.entry(name.to_string()).or_default().push((p.repo.clone(), ix));
                 }
-                Ecosystem::Pypi => {}
+                Ecosystem::Pypi | Ecosystem::Npm => {}
             }
         }
+        self.index_scripts(files, projects);
         let has_lib: HashSet<(&str, &str)> = files
             .iter()
             .filter_map(|f| f.path.strip_suffix("src/lib.rs").map(|d| (f.repo.as_str(), d)))
@@ -516,15 +555,23 @@ impl Linker {
                     self.go_module(f, o, file, &go_mods, is_target);
                 }
                 Language::Rust => self.rust_modules(f, o, file, &crate_dirs, &has_lib),
+                _ => self.script_module(f, o, file),
             }
             for (i, s) in o.symbols.iter().enumerate().skip(1) {
                 let ix = file + i as u32;
-                if s.kind != NodeKind::Method {
+                let parent = o.symbols[s.parent as usize].kind;
+                // `namespace x { function f() {} }`
+                let nested = o.language.is_script() && parent == NodeKind::Module;
+                if s.kind != NodeKind::Method && !nested {
                     continue;
                 }
                 self.members.entry((file + s.parent, s.name.clone())).or_insert(ix);
+                // What an interface asks for is not one more method to choose from.
+                if nested || parent == NodeKind::Interface {
+                    continue;
+                }
                 self.methods
-                    .entry((f.repo.clone(), o.language, s.name.clone()))
+                    .entry((f.repo.clone(), family(o.language), s.name.clone()))
                     .and_modify(|m| *m = None)
                     .or_insert(Some(ix));
             }
@@ -589,10 +636,15 @@ impl Linker {
         for i in o.imports.iter().filter(|i| i.module == inline && i.local.is_none()) {
             match i.binds.as_str() {
                 "" => {}
+                // `export { a }`
+                name if i.path.is_empty() && i.member.as_deref() == Some(name) => {}
                 "*" => self.modules[module].globs.push(i.clone()),
                 _ if i.implied => self.modules[module].unnamed.push(i.clone()),
                 name => {
-                    self.modules[module].imports.insert(name.to_string(), i.clone());
+                    let before = self.modules[module].imports.insert(name.to_string(), i.clone());
+                    if let Some(before) = before.filter(|_| o.language == Language::Rust) {
+                        self.modules[module].rivals.insert(name.to_string(), before);
+                    }
                 }
             }
         }
@@ -770,9 +822,10 @@ impl Linker {
                 }
             }
             Some((top, rest)) => {
-                let rest = rest.strip_suffix("/mod").map(|r| r.replace('/', "."));
-                match rest {
-                    Some(r) => (top.into(), dotted(top, &r), true),
+                // Each file in `tests` is a crate, and what is below it are their modules.
+                let inside = rest.strip_suffix("/mod").or(rest.contains('/').then_some(rest));
+                match inside {
+                    Some(r) => (top.into(), dotted(top, &r.replace('/', ".")), true),
                     None => (top.into(), top.into(), false),
                 }
             }
@@ -812,11 +865,22 @@ impl Linker {
                 },
             );
             self.take_imports(ix, o, qual);
-            if (registered || at != 0) && krate != usize::MAX {
+            if registered && krate != usize::MAX {
                 self.rust.entry((krate, path)).or_insert(ix);
             }
         }
         for (i, s) in o.symbols.iter().enumerate() {
+            // Traits lend their default methods to what implements them.
+            let bases: Vec<String> = s
+                .refs
+                .iter()
+                .filter(|r| r.kind == RefKind::Implements)
+                .map(|r| r.path.clone())
+                .collect();
+            let scope = (f.repo.clone(), f.path.clone(), enclosing_module(o, i).to_string());
+            if let (false, Some(&m)) = (bases.is_empty(), self.module_of.get(&scope)) {
+                self.bases.insert(file + i as u32, (m, bases));
+            }
             if let (Some(owner), true) = (&s.owner, krate != usize::MAX) {
                 self.crate_members
                     .entry((krate, owner.clone(), s.name.clone()))
@@ -858,9 +922,12 @@ impl Linker {
                 };
                 let Some(&m) = self.module_of.get(&scope(in_module)) else { continue };
                 for r in &s.refs {
-                    let Some((to, inferred)) = self.resolve_ref(m, o, file, i, &r.path) else {
+                    let Some((mut to, inferred)) = self.resolve_ref(m, o, file, i, r) else {
                         continue;
                     };
+                    if r.is_type {
+                        to = self.twins.get(&to).copied().unwrap_or(to);
+                    }
                     if to == from || to == file && i == 0 {
                         continue;
                     }
@@ -907,34 +974,49 @@ impl Linker {
         o: &Outline,
         file: NodeIx,
         symbol: usize,
-        path: &str,
+        r: &Ref,
     ) -> Option<(NodeIx, bool)> {
         let language = o.language;
-        let guess = |this: &Self, name: &str| {
-            if too_common(name) {
-                return None;
-            }
-            let key = (this.modules[m].repo.clone(), language, name.to_string());
-            this.methods.get(&key).copied().flatten().map(|n| (n, true))
-        };
+        let path = r.path.as_str();
+        let scope = Scope { module: m, symbol: file + symbol as u32 };
         if let Some(method) = path.strip_prefix('.') {
-            return guess(self, method);
+            let known = r.on.as_ref().and_then(|on| self.method_on(scope, on, method));
+            return match known {
+                Some(found) => found.map(|n| (n, false)),
+                None if r.kind != RefKind::Call => None,
+                None => self.guess(m, language, method).map(|n| (n, true)),
+            };
         }
         let s = &o.symbols[symbol];
         if let (Some(member), Some(owner)) = (path.strip_prefix("self."), &s.owner) {
             let home = self.owner_type(m, file + s.parent, owner);
-            let found = home
-                .and_then(|t| self.member(t, member, 0))
-                .or_else(|| {
-                    let key = (self.modules[m].krate, owner.clone(), member.to_string());
-                    (language == Language::Rust)
-                        .then(|| self.crate_members.get(&key).copied().flatten())
-                        .flatten()
-                })
-                .map(|n| (n, false));
-            return found.or_else(|| guess(self, member));
+            let found = home.and_then(|t| self.method(t, member)).or_else(|| {
+                let key = (self.modules[m].krate, owner.clone(), member.to_string());
+                (language == Language::Rust)
+                    .then(|| self.crate_members.get(&key).copied().flatten())
+                    .flatten()
+            });
+            if let Some(n) = found {
+                return Some((n, false));
+            }
+            // A mixin can call what only the class it is mixed into has.
+            return (r.kind == RefKind::Call)
+                .then(|| self.guess(m, language, member))?
+                .map(|n| (n, true));
+        }
+        if let (Some(member), Some(ty)) = (path.strip_prefix("super."), self.own_type(scope.symbol))
+            && language != Language::Rust
+        {
+            return self.inherited(ty, member).map(|n| (n, false));
         }
         let parts: Vec<&str> = path.split('.').collect();
+        // `config.client.get()`, through what `client` holds.
+        if let Some((value, name)) = path.rsplit_once('.')
+            && let Some(thing) = self.named(scope, value, 0)
+            && let Some(Some(n)) = self.member_of(thing, name)
+        {
+            return Some((n, false));
+        }
         // An import inside this very function comes before anything outside it.
         let mut local = o.imports.iter().filter(|i| i.local == Some(symbol as u32));
         if let Some(import) = local.clone().rfind(|i| i.binds == parts[0]) {
@@ -1005,23 +1087,40 @@ impl Linker {
         }
     }
 
-    /// A member of a type, searching base classes when the type itself lacks it.
-    fn member(&self, ty: NodeIx, name: &str, hops: u32) -> Option<NodeIx> {
-        if hops > MAX_HOPS {
+    /// Resolve a path starting from the names visible in a namespace. Globs come last, and each
+    /// module is asked once, however many of them lead to it.
+    fn lookup(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
+        let found = self.without_globs(m, parts, hops);
+        if found.is_some() || parts.is_empty() || self.modules[m].through.is_empty() {
+            return found;
+        }
+        if self.modules[m].language.is_some_and(Language::is_script) {
+            return self.modules[m].through.iter().find_map(|&t| self.exported(t, parts, hops + 1));
+        }
+        // Anchored paths say themselves where to look.
+        if matches!(parts[0], "crate" | "self" | "super") {
             return None;
         }
-        if let Some(&n) = self.members.get(&(ty, name.to_string())) {
-            return Some(n);
-        }
-        let (m, bases) = self.bases.get(&ty)?;
-        bases.iter().find_map(|b| match self.lookup(*m, &b.split('.').collect::<Vec<_>>(), 0)? {
-            Hit::Node(base) if base != ty => self.member(base, name, hops + 1),
-            _ => None,
-        })
+        self.beyond(m, |t| self.without_globs(t, parts, hops + 1))
     }
 
-    /// Resolve a path starting from the names visible in a namespace.
-    fn lookup(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
+    /// The first answer from the modules that the globs of `m` lead to, near ones first.
+    fn beyond<T>(&self, m: ModIx, ask: impl Fn(ModIx) -> Option<T>) -> Option<T> {
+        let mut asked: HashSet<ModIx> = HashSet::from([m]);
+        let mut next: Vec<ModIx> = self.modules[m].through.iter().rev().copied().collect();
+        while let Some(m) = next.pop() {
+            if !asked.insert(m) {
+                continue;
+            }
+            if let Some(found) = ask(m) {
+                return Some(found);
+            }
+            next.extend(self.modules[m].through.iter().rev());
+        }
+        None
+    }
+
+    fn without_globs(&self, m: ModIx, parts: &[&str], hops: u32) -> Option<Hit> {
         if hops > MAX_HOPS {
             return None;
         }
@@ -1032,9 +1131,12 @@ impl Linker {
         {
             return hit;
         }
-        // An inline `mod x { .. }` is both a symbol and a namespace to go on into.
+        // An inline `mod x { .. }` is both a symbol and a namespace to go on into, and a function
+        // can have the name of a module.
         let inline = |n: NodeIx| {
-            let within = !rest.is_empty() && self.graph.node(n).kind == NodeKind::Module;
+            use NodeKind::{Constant, Function, Macro, Module};
+            let kind = self.graph.node(n).kind;
+            let within = !rest.is_empty() && matches!(kind, Module | Function | Macro | Constant);
             within.then(|| self.child(m, head)).flatten()
         };
         if let Some(&n) = module.names.get(head)
@@ -1048,43 +1150,68 @@ impl Linker {
         if let Some(import) = module.imports.get(head)
             && let Some(hit) = self.follow(m, import, rest, hops + 1)
         {
-            return Some(hit);
+            // `use a::Load` for a trait and `use a_macros::Load` for what derives it.
+            let settled = |hit| match hit {
+                Hit::Node(n) => self.graph.node(n).name != *parts.last().unwrap_or(&head),
+                Hit::Module(_) => false,
+            };
+            let rival = module.rivals.get(head).filter(|_| settled(hit));
+            let rival = rival.and_then(|r| self.follow(m, r, rest, hops + 1));
+            return Some(rival.filter(|&r| !settled(r)).unwrap_or(hit));
         }
         if let Some(package) = module.package
             && let Some(&n) = self.modules[package].names.get(head)
         {
             return Some(Hit::Node(self.descend(n, rest)));
         }
-        for glob in &module.globs {
-            if let Some(Hit::Module(target)) = self.follow(m, glob, &[], hops + 1)
-                && target != m
-                && let Some(hit) = self.lookup(target, parts, hops + 1)
-            {
-                return Some(hit);
+        None
+    }
+
+    /// Where the globs of every module lead. What one brings in can be what the next one's path
+    /// begins with, so this goes on until nothing new turns up.
+    fn find_globs(&mut self) {
+        let with: Vec<ModIx> =
+            (0..self.modules.len()).filter(|&m| !self.modules[m].globs.is_empty()).collect();
+        for _ in 0..MAX_HOPS {
+            let lead = |&m: &ModIx| -> Vec<ModIx> {
+                let globs = self.modules[m].globs.iter();
+                globs
+                    .filter_map(|glob| match self.follow(m, glob, &[], 0)? {
+                        Hit::Module(target) => Some(target).filter(|&t| t != m),
+                        Hit::Node(_) => None,
+                    })
+                    .collect()
+            };
+            let found: Vec<Vec<ModIx>> = with.iter().map(lead).collect();
+            let mut changed = false;
+            for (&m, targets) in with.iter().zip(found) {
+                changed |= self.modules[m].through != targets;
+                self.modules[m].through = targets;
+            }
+            if !changed {
+                break;
             }
         }
-        None
     }
 
     /// `Type::member`; settles for the type when the member is not a symbol (a variant, an
     /// inherited or derived method).
     fn descend(&self, n: NodeIx, rest: &[&str]) -> NodeIx {
         match rest.first() {
-            Some(member) => {
-                let node = self.graph.node(n);
-                self.member(n, member, 0)
-                    .or_else(|| {
-                        let file = (node.repo.clone(), node.path.clone(), String::new());
-                        let krate = self.modules[*self.module_of.get(&file)?].krate;
-                        let key = (krate, node.name.clone(), member.to_string());
-                        (node.language == Some(Language::Rust))
-                            .then(|| self.crate_members.get(&key).copied().flatten())
-                            .flatten()
-                    })
-                    .unwrap_or(n)
-            }
+            Some(member) => self.method(n, member).unwrap_or(n),
             None => n,
         }
+    }
+
+    /// Rust: a method in an `impl` that is not in the file of its type.
+    fn elsewhere(&self, ty: NodeIx, member: &str) -> Option<NodeIx> {
+        let node = self.graph.node(ty);
+        if node.language != Some(Language::Rust) {
+            return None;
+        }
+        let file = (node.repo.clone(), node.path.clone(), String::new());
+        let krate = self.modules[*self.module_of.get(&file)?].krate;
+        *self.crate_members.get(&(krate, node.name.clone(), member.to_string()))?
     }
 
     /// Paths beginning `crate`, `self` or `super`. `None` when the path is not anchored.
@@ -1120,10 +1247,19 @@ impl Linker {
         Some(target.and_then(|t| self.lookup(t, rest, hops + 1)))
     }
 
+    /// `mod name { .. }` in the very file that `m` is in.
+    fn inline(&self, m: ModIx, name: &str) -> Option<ModIx> {
+        let node = self.graph.node(self.modules[m].node);
+        let key = (node.repo.clone(), node.path.clone(), dotted(&node.qual, name));
+        self.module_of.get(&key).copied()
+    }
+
     fn child(&self, m: ModIx, name: &str) -> Option<ModIx> {
         let module = &self.modules[m];
         match module.language? {
-            Language::Rust => self.rust.get(&(module.krate, dotted(&module.path, name))).copied(),
+            Language::Rust => self
+                .inline(m, name)
+                .or_else(|| self.rust.get(&(module.krate, dotted(&module.path, name))).copied()),
             // Submodules are attributes of a package.
             Language::Python if self.graph.node(module.node).name.starts_with("__init__.") => {
                 self.python_named(&dotted(&module.path, name), &module.repo)
@@ -1187,6 +1323,7 @@ impl Linker {
                 let root = *self.rust.get(&(krate, String::new()))?;
                 self.lookup(root, &parts[1..], hops + 1)
             }
+            _ => self.follow_script(m, import, rest, hops),
         }
     }
 
@@ -1200,6 +1337,9 @@ impl Linker {
 
     /// The external package an unresolved import must come from.
     fn package_of(&mut self, language: Language, path: &str, m: ModIx) -> Option<NodeIx> {
+        if language.is_script() {
+            return self.script_package(path);
+        }
         let head = match language {
             Language::Go => path,
             _ => path.split('.').next().unwrap_or(path),
@@ -1241,6 +1381,7 @@ impl Linker {
                 let id = node_id("ext/crates", real, "");
                 self.graph.find(&id)
             }
+            _ => None,
         }
     }
 }

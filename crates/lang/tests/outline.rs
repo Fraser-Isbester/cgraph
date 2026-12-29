@@ -97,7 +97,7 @@ func (s *S[T]) Run(a, b int, c ...q.T) (r error) {
 #[test]
 fn go() {
     let o = parse(Language::Go, GO);
-    assert_eq!(quals(&o), ["S", "I", "A", "X", "init", "init#2", "S.Run"]);
+    assert_eq!(quals(&o), ["S", "I", "I.F", "A", "X", "init", "init#2", "S.Run"]);
     assert_eq!(o.package.as_deref(), Some("m"));
     let run = get(&o, "S.Run");
     assert_eq!((run.kind, run.parent, run.owner.as_deref()), (NodeKind::Method, 1, Some("S")));
@@ -200,6 +200,93 @@ fn changed(language: Language, a: &str, b: &str) -> Vec<String> {
         .collect()
 }
 
+const TS: &str = "#!/usr/bin/env node
+import React, { useState as state, type Kind } from 'react';
+import * as path from 'node:path';
+export * from './other';
+export { state as again };
+
+/** A store. */
+export abstract class Store<T> extends Base<T> implements Sink {
+  static #count = 0;
+  items: Map<string, T> = new Map();
+  constructor(private log: Log) { super(); }
+  get size(): number { return this.items.size; }
+  load(id: string): T;
+  load(id: string, or?: T): T { return this.items.get(id) ?? or!; }
+  save = async (x: T) => { this.log.write(x); };
+  abstract close(): void;
+}
+
+export interface Sink { write(x: string): void; label: string }
+export type Id = string | number;
+export enum Level { Low, High }
+export namespace Deep { export function inner() { helper(); } }
+
+const helper = (x: number) => x + LIMIT;
+export const LIMIT = 3;
+export default function App({ items }: Props) {
+  const [open, setOpen] = state(false);
+  return <Row onClick={() => setOpen(!open)}>{items.map(row)}</Row>;
+}
+function row() {}
+";
+
+#[test]
+fn typescript() {
+    let o = parse(Language::Tsx, TS);
+    assert!(!o.recovered);
+    assert_eq!(
+        quals(&o),
+        [
+            "Store",
+            "Store.constructor",
+            "Store.size",
+            "Store.load",
+            "Store.save",
+            "Store.close",
+            "Sink",
+            "Sink.write",
+            "Id",
+            "Level",
+            "Deep",
+            "Deep.inner",
+            "helper",
+            "LIMIT",
+            "App",
+            "row",
+        ]
+    );
+    // Overloads are part of what they describe.
+    let load = get(&o, "Store.load");
+    assert_eq!((load.start, load.end), (13, 14));
+    assert_eq!(get(&o, "Store").kind, NodeKind::Type);
+    assert_eq!(get(&o, "Sink").kind, NodeKind::Interface);
+    assert!(get(&o, "App").exported && !get(&o, "row").exported);
+    assert!(refs(&o, "Store").contains(&"impl Base".to_string()), "{:?}", refs(&o, "Store"));
+    let app = refs(&o, "App");
+    assert!(app.contains(&"Row()".to_string()), "{app:?}");
+    assert!(!app.iter().any(|r| r.starts_with("setOpen") || r.starts_with("open")), "{app:?}");
+    assert_eq!(
+        imports(&o),
+        [
+            ("react", "React"),
+            ("react", "state"),
+            ("react", "Kind"),
+            ("node:path", "path"),
+            ("./other", "*"),
+            ("", "again"),
+            ("", "default"),
+        ]
+    );
+}
+
+#[test]
+fn minified_scripts_are_not_source() {
+    let source = format!("var a={};{}", 1, "function b(c){return c}".repeat(4000));
+    assert!(outline(Language::JavaScript, source.as_bytes(), Detail::Full).is_none());
+}
+
 #[test]
 fn formatting_and_comments_are_invisible() {
     let none: [&str; 0] = [];
@@ -224,6 +311,14 @@ fn formatting_and_comments_are_invisible() {
             Language::Go,
             "package m\nfunc f(a int) { g(a); h(a) }\n",
             "package m\n\n// Docs\nfunc f(a int) {\n\tg(a) // why\n\th(a)\n}\n",
+        ),
+        none
+    );
+    assert_eq!(
+        changed(
+            Language::TypeScript,
+            "function f(a: number) { return g(a, 1); }",
+            "/** Docs */\nfunction f(\n  a: number,\n) {\n  // why\n  return g(a, 1);\n}\n",
         ),
         none
     );
@@ -295,6 +390,10 @@ fn hostile_input_is_survivable() {
     outline(Language::Python, deep.as_bytes(), Detail::Full);
     let deep = format!("fn f() {{ m!{}{} }}", "(".repeat(20_000), ")".repeat(20_000));
     outline(Language::Rust, deep.as_bytes(), Detail::Full);
+    let deep = format!("const x = {}1{};", "[".repeat(50_000), "]".repeat(50_000));
+    outline(Language::TypeScript, deep.as_bytes(), Detail::Full);
+    let deep = format!("{}{}", "function f() {".repeat(5_000), "}".repeat(5_000));
+    outline(Language::TypeScript, deep.as_bytes(), Detail::Full);
     let o = parse(Language::Python, "def ok(): pass\ndef broken(:\n  x = \ndef also_ok(): pass\n");
     assert!(o.recovered);
     assert!(quals(&o).contains(&"ok"));

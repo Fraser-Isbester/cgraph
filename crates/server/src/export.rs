@@ -4,6 +4,7 @@
 use crate::api::{HISTORY_ROWS, MAP_NODES};
 use crate::assets::FILES;
 use anyhow::{Context, Result};
+use cgraph_engine::atlas::Atlas;
 use cgraph_engine::model::Model;
 use cgraph_engine::views::{DEFAULT_HALF_LIFE, HotQuery, Lens, Level};
 use serde::Serialize;
@@ -13,6 +14,9 @@ use std::path::Path;
 /// Details per file. One file each would be thousands of tiny requests' worth of files, one
 /// file for all would be megabytes before anything shows.
 const SHARD: usize = 40;
+
+/// Places inside systems, nearest to the top first. The rest is for a live server.
+const MAX_VIEWS: usize = 2_000;
 
 pub fn export(model: &Model, out: &Path) -> Result<()> {
     let data = out.join("data");
@@ -48,6 +52,22 @@ pub fn export(model: &Model, out: &Path) -> Result<()> {
         }
     }
     write("map.json", &model.map(MAP_NODES))?;
+    // Without the repositories, the page says so and the rest of it still works.
+    let (brief, places, views) = match Atlas::of_model(model, None) {
+        Ok(atlas) => (Some(atlas.brief()), atlas.places(), atlas.views(MAX_VIEWS)),
+        Err(e) => {
+            eprintln!("systems are left out: {e:#}");
+            (None, Vec::new(), Vec::new())
+        }
+    };
+    write("brief.json", &brief)?;
+    write("places.json", &places)?;
+    let scopes: Vec<&String> = views.iter().map(|(scope, _)| scope).collect();
+    write("systems-ids.json", &scopes)?;
+    for (i, shard) in views.chunks(SHARD).enumerate() {
+        let shard: BTreeMap<&String, _> = shard.iter().map(|(id, view)| (id, view)).collect();
+        write(&format!("systems-{i}.json"), &shard)?;
+    }
     let details = model.details(DEFAULT_HALF_LIFE);
     // All of them, not only those on the map: tables and search lead to the rest.
     let ids: Vec<String> = model.graph.nodes.iter().map(|n| n.id()).collect();
@@ -69,7 +89,8 @@ fn forget_details(data: &Path) -> Result<()> {
     for entry in std::fs::read_dir(data)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let number = name.strip_prefix("detail-").and_then(|n| n.strip_suffix(".json"));
+        let shard = name.strip_prefix("detail-").or(name.strip_prefix("systems-"));
+        let number = shard.and_then(|n| n.strip_suffix(".json"));
         if number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }

@@ -89,7 +89,7 @@ fn rebuild(repo: &Repo, progress: index::Progress) -> Result<Rebuild> {
     let options = Options {
         name: Some(repo.name.clone()),
         trunk: repo.trunk_pinned.then(|| repo.trunk_name.clone()),
-        rebuild: false,
+        ..Options::default()
     };
     index::index(&mut fresh, Path::new(&repo.location), &options, progress)?;
     Ok(match fresh.load(&repo.name)? {

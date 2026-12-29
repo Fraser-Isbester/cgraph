@@ -2,16 +2,25 @@
 
 use crate::args::date;
 use anyhow::Result;
+use cgraph_engine::atlas::brief::{Brief, Reading};
+use cgraph_engine::atlas::{BoxKind, Edge, LinkKind, View};
 use cgraph_engine::index::Report;
 use cgraph_engine::model::{DAY, Model};
+use cgraph_engine::survey::{Activity, Kind, Survey, System};
 use cgraph_engine::verify::Check;
 use cgraph_engine::views::*;
+use cgraph_engine::wiring::{Certainty, Link, Outcome, Wiring};
 use serde::Serialize;
-use std::io::{IsTerminal, Write, stdout};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _, stdout};
 
 pub struct Out {
     json: bool,
     color: bool,
+    /// Kept here instead of printed.
+    kept: Option<RefCell<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +51,14 @@ fn clip(text: &str, max: usize) -> String {
     format!("…{}", text.chars().skip(n - max + 1).collect::<String>())
 }
 
+/// Keep the start, for prose.
+fn start(text: &str, max: usize) -> String {
+    if width(text) <= max {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(max - 1).collect::<String>().trim_end())
+}
+
 /// Whatever a repository contains comes from strangers. Keep it from driving the terminal.
 fn safe(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
@@ -58,6 +75,9 @@ fn plural(n: usize, noun: &str) -> String {
         _ if noun.ends_with('h') => "es",
         _ => "s",
     };
+    if let Some(stem) = noun.strip_suffix('y').filter(|_| n != 1) {
+        return format!("{n} {stem}ies");
+    }
     format!("{n} {noun}{ending}")
 }
 
@@ -75,7 +95,14 @@ fn span(seconds: i64) -> String {
 impl Out {
     pub fn new(json: bool) -> Out {
         let color = stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        Out { json, color }
+        Out { json, color, kept: None }
+    }
+
+    /// What `say` would print, as plain text.
+    pub fn text(say: impl FnOnce(&Out) -> Result<()>) -> Result<String> {
+        let out = Out { json: false, color: false, kept: Some(RefCell::default()) };
+        say(&out)?;
+        Ok(out.kept.map(RefCell::into_inner).unwrap_or_default())
     }
 
     fn paint(&self, style: &str, text: &str) -> String {
@@ -88,7 +115,10 @@ impl Out {
     }
 
     fn line(&self, text: &str) -> Result<()> {
-        writeln!(stdout().lock(), "{text}")?;
+        match &self.kept {
+            Some(kept) => writeln!(kept.borrow_mut(), "{text}")?,
+            None => writeln!(stdout().lock(), "{text}")?,
+        }
         Ok(())
     }
 
@@ -110,14 +140,272 @@ impl Out {
                 Left => format!("{text}{pad}"),
             }
         };
-        let mut out = stdout().lock();
         let head: Vec<String> =
             columns.iter().enumerate().map(|(i, (name, _))| cell(i, name, DIM)).collect();
-        writeln!(out, "{}", head.join("  "))?;
+        let mut out = vec![head.join("  ")];
         for r in rows {
             let cells: Vec<String> =
                 r.iter().enumerate().map(|(i, (t, s))| cell(i, t, s)).collect();
-            writeln!(out, "{}", cells.join("  "))?;
+            out.push(cells.join("  "));
+        }
+        self.line(&out.join("\n"))
+    }
+
+    pub fn survey(&self, s: &Survey, all: bool, limit: usize) -> Result<()> {
+        if self.json {
+            return self.print_json(s);
+        }
+        let shown: Vec<&System> = s.systems.iter().filter(|x| all || !x.support).collect();
+        let rows: Vec<_> = shown
+            .iter()
+            .take(limit)
+            .map(|x| {
+                let state = match x.activity {
+                    Activity::Active => ("active", GREEN),
+                    Activity::Quiet => ("quiet", ""),
+                    Activity::Dormant => ("dormant", DIM),
+                    Activity::Unknown => ("?", DIM),
+                };
+                let kind = if x.kind == Kind::Program { "program" } else { "package" };
+                let since = |t: Option<i64>| t.map_or("?".into(), |t| span((s.as_of - t).max(0)));
+                let languages: Vec<&str> =
+                    x.languages.iter().take(2).map(|l| l.0.as_str()).collect();
+                vec![
+                    (safe(&clip(&x.id, 60)), BOLD),
+                    (kind.to_string(), ""),
+                    (x.lines.to_string(), ""),
+                    (languages.join(", "), ""),
+                    (since(x.first), ""),
+                    (state.0.to_string(), state.1),
+                    (x.recent_commits.to_string(), ""),
+                    (safe(x.authors.first().map_or("", |a| a.0.as_str())), ""),
+                    (safe(&start(x.about.as_ref().map_or("", |a| a.0.as_str()), 70)), DIM),
+                ]
+            })
+            .collect();
+        self.table(
+            &[
+                ("system", Left),
+                ("kind", Left),
+                ("lines", Right),
+                ("languages", Left),
+                ("age", Right),
+                ("state", Left),
+                ("90d", Right),
+                ("most commits by", Left),
+                ("in its own words", Left),
+            ],
+            &rows,
+        )?;
+        self.line("")?;
+        if shown.len() > limit {
+            self.line(&format!("{} more: raise --limit", shown.len() - limit))?;
+        }
+        let hidden = s.systems.len() - shown.len();
+        if hidden > 0 {
+            self.line(&format!("{hidden} examples, tests and tools not shown: add --all"))?;
+        }
+        if s.unowned.files > 0 {
+            self.line(&format!(
+                "{} of code, {} lines, in no system",
+                plural(s.unowned.files, "file"),
+                s.unowned.lines
+            ))?;
+        }
+        let mix: Vec<String> =
+            s.classes.iter().map(|(c, t)| format!("{} {}", t.files, c.name())).collect();
+        self.line(&format!(
+            "{}: {}",
+            match s.repos.len() {
+                1 => "1 repository".to_string(),
+                n => format!("{n} repositories"),
+            },
+            mix.join(", ")
+        ))?;
+        if !s.unknown.is_empty() {
+            let kinds: Vec<String> =
+                s.unknown.iter().take(8).map(|(e, n)| format!("{} ×{n}", safe(e))).collect();
+            self.line(&self.paint(DIM, &format!("unknown: {}", kinds.join(", "))))?;
+        }
+        for r in s.repos.iter().filter(|r| r.shallow) {
+            self.line(&format!("{} is a shallow clone: its ages are unknown", safe(&r.name)))?;
+        }
+        Ok(())
+    }
+
+    pub fn wiring(&self, w: &Wiring, all: bool, why: bool, unresolved: bool) -> Result<()> {
+        if self.json {
+            return self.print_json(w);
+        }
+        let shown: Vec<&Link> = w.links.iter().filter(|l| all || !l.support).collect();
+        let (mut declared, mut inferred, mut wraps, mut external, mut lost) = (0, 0, 0, 0, 0);
+        let mut rows = Vec::new();
+        for l in &shown {
+            let (code, style) = match &l.outcome {
+                Outcome::Code { systems, certainty } => {
+                    let sure = *certainty == Certainty::Declared;
+                    *(if sure { &mut declared } else { &mut inferred }) += 1;
+                    let mark = if sure { "" } else { " (inferred)" };
+                    (format!("{}{mark}", systems.join(", ")), GREEN)
+                }
+                Outcome::Wraps { base } => {
+                    wraps += 1;
+                    (format!("only configures {base}"), "")
+                }
+                Outcome::External => {
+                    external += 1;
+                    ("external".to_string(), DIM)
+                }
+                Outcome::Unresolved { reason } => {
+                    lost += 1;
+                    (format!("? {reason}"), RED)
+                }
+            };
+            if unresolved && !matches!(l.outcome, Outcome::Unresolved { .. }) {
+                continue;
+            }
+            let init = if l.init { " (init)" } else { "" };
+            rows.push(vec![
+                (safe(&format!("{}/{}{init}", l.kind, l.workload)), BOLD),
+                (safe(&clip(l.image.split('@').next().unwrap_or_default(), 60)), ""),
+                (safe(&code), style),
+            ]);
+            if why {
+                let defined = std::iter::once(format!("defined in {}", l.defined[0]));
+                for step in defined.chain(l.steps.iter().cloned()) {
+                    rows.push(vec![
+                        (String::new(), ""),
+                        (String::new(), ""),
+                        (safe(&format!("  {step}")), DIM),
+                    ]);
+                }
+            }
+        }
+        self.table(&[("runs", Left), ("image", Left), ("code", Left)], &rows)?;
+        self.line("")?;
+        self.line(&format!(
+            "{}: {} run code here ({inferred} inferred), {wraps} configure another image, \
+             {external} external, {lost} unresolved",
+            plural(shown.len(), "container"),
+            declared + inferred,
+        ))?;
+        if w.links.len() > shown.len() {
+            let hidden = w.links.len() - shown.len();
+            self.line(&format!("{hidden} in examples, tests and tools not shown: add --all"))?;
+        }
+        if !w.unreadable.is_empty() {
+            let some: Vec<String> = w.unreadable.iter().take(5).map(|p| safe(p)).collect();
+            self.line(&format!(
+                "{} could not be read: {}",
+                plural(w.unreadable.len(), "file"),
+                some.join(", ")
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn brief(&self, b: &Brief) -> Result<()> {
+        if self.json {
+            return self.print_json(b);
+        }
+        self.line(brief(b, |style, text| self.paint(style, text)).trim_end())
+    }
+
+    pub fn map(&self, v: &View, why: bool) -> Result<()> {
+        if self.json {
+            return self.print_json(v);
+        }
+        let mut order: Vec<usize> = (0..v.nodes.len()).collect();
+        order.sort_by_key(|i| (v.nodes[*i].layer, std::cmp::Reverse(v.nodes[*i].lines)));
+        let linked: BTreeSet<usize> = v.edges.iter().flat_map(|e| [e.from, e.to]).collect();
+        let mut rows = Vec::new();
+        for i in order {
+            let n = &v.nodes[i];
+            // They are named where they are used.
+            if matches!(n.kind, BoxKind::External | BoxKind::Unresolved) {
+                continue;
+            }
+            let mut uses: Vec<String> = Vec::new();
+            let mut because = Vec::new();
+            let mut by_end: BTreeMap<usize, Vec<&Edge>> = BTreeMap::new();
+            for e in v.edges.iter().filter(|e| e.from == i && e.kind != LinkKind::Together) {
+                by_end.entry(e.to).or_default().push(e);
+            }
+            for (to, edges) in by_end {
+                let other = &v.nodes[to];
+                let how: Vec<&str> = edges.iter().map(|e| verb(e.kind)).collect();
+                let sure = edges.iter().any(|e| e.certainty == Certainty::Declared);
+                let sure = if sure { "" } else { ", inferred" };
+                let lost = if other.kind == BoxKind::Unresolved { "? " } else { "" };
+                uses.push(format!("{lost}{} ({}{sure})", other.name, how.join(", ")));
+                for e in edges {
+                    let said = e.evidence.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+                    because.push(format!("  {} {}: {said}", verb(e.kind), other.name));
+                }
+            }
+            for e in v.edges.iter().filter(|e| e.kind == LinkKind::Together) {
+                if e.from == i || e.to == i {
+                    let other = &v.nodes[if e.from == i { e.to } else { e.from }];
+                    because.push(format!("  changes with {}: {}", other.name, e.evidence[0]));
+                }
+            }
+            let state = match n.activity {
+                _ if n.new => ("new", GREEN),
+                Activity::Active => ("active", GREEN),
+                Activity::Quiet => ("quiet", ""),
+                Activity::Dormant => ("dormant", DIM),
+                Activity::Unknown => ("?", DIM),
+            };
+            let languages: Vec<&str> = n.languages.iter().take(2).map(|l| l.0.as_str()).collect();
+            let uses = match (uses.is_empty(), linked.contains(&i)) {
+                (true, false) => (String::from("no links found"), DIM),
+                (true, true) => (String::new(), ""),
+                (false, _) => (safe(&uses.join(", ")), ""),
+            };
+            rows.push(vec![
+                (safe(&clip(&n.name, 44)), BOLD),
+                (n.lines.to_string(), ""),
+                (languages.join(", "), ""),
+                (state.0.to_string(), state.1),
+                uses,
+            ]);
+            if why {
+                for b in because {
+                    let empty = || (String::new(), "");
+                    rows.push(vec![empty(), empty(), empty(), empty(), (safe(&b), DIM)]);
+                }
+            }
+        }
+        self.table(
+            &[
+                ("name", Left),
+                ("lines", Right),
+                ("languages", Left),
+                ("state", Left),
+                ("uses", Left),
+            ],
+            &rows,
+        )?;
+        self.line("")?;
+        for (title, list) in [("used by", &v.used_by), ("uses", &v.uses)] {
+            let names: BTreeSet<&str> = list.iter().map(|o| o.name.as_str()).collect();
+            if !names.is_empty() {
+                let some: Vec<String> = names.iter().take(12).map(|n| safe(n)).collect();
+                let more = names.len().saturating_sub(some.len());
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                self.line(&format!("{title}, elsewhere: {}{more}", some.join(", ")))?;
+            }
+        }
+        if v.hidden > 0 {
+            self.line(&format!("{} examples, tests and tools not shown: add --all", v.hidden))?;
+        }
+        if !v.unread.is_empty() {
+            let gaps: Vec<String> =
+                v.unread.iter().take(6).map(|(l, n)| format!("{l} ({n} lines)")).collect();
+            self.line(&format!(
+                "imports are not read in {}, so links may be missing",
+                gaps.join(", ")
+            ))?;
         }
         Ok(())
     }
@@ -143,7 +431,8 @@ impl Out {
                         "new_commits": r.new_commits, "pruned_commits": r.pruned_commits,
                         "total_commits": r.total_commits, "changed_files": r.changed_files,
                         "removed_files": r.removed_files, "unchanged": r.unchanged,
-                        "shallow": r.shallow, "seconds": r.elapsed.as_secs_f64(),
+                        "shallow": r.shallow, "named_files": r.named_files,
+                        "strange_files": r.strange_files, "seconds": r.elapsed.as_secs_f64(),
                     })
                 })
                 .collect();
@@ -162,6 +451,14 @@ impl Out {
                 parts.push(format!("{} files changed on {}", r.changed_files, safe(&r.trunk_name)));
                 parts.push(format!("{} branch tips", r.branches));
                 self.line(&format!("{name}: {} in {took}", parts.join(", ")))?;
+            }
+            if r.named_files > 0 {
+                let others = match r.strange_files {
+                    0 => String::new(),
+                    n => format!(", without {n} that are not like that on {}", safe(&r.trunk_name)),
+                };
+                let files = r.named_files;
+                self.line(&format!("  links of {files} files taken from the index{others}"))?;
             }
             if r.shallow {
                 self.line(
@@ -280,6 +577,12 @@ impl Out {
         self.line(&format!("  dependency edges by evidence: {}", sources.join(", ")))?;
         let f = &o.focus;
         self.line(&format!("\n{}", self.paint(BOLD, "Focus")))?;
+        if o.generated_from.iter().all(|r| r.commits <= 1) {
+            return self.line(
+                "  This clone has a single commit, so nothing can be called recent.\n  \
+                 `git fetch --unshallow` brings the history.",
+            );
+        }
         self.line(&format!(
             "  half of all activity is in {} of {} symbols; {} have gone cold",
             f.half_of_heat_in, f.symbols, f.cold
@@ -302,7 +605,7 @@ impl Out {
                 span(b),
                 f.cycle_coverage * 100.0
             ))?,
-            _ => self.line("  first commit to trunk: git holds no evidence")?,
+            _ => self.line("  first commit to trunk: git shows too few branches to tell")?,
         }
         let r = &o.reverts;
         self.line(&format!(
@@ -615,6 +918,153 @@ impl Out {
             }
         }
         Ok(())
+    }
+}
+
+/// The brief as text.
+fn brief(b: &Brief, paint: impl Fn(&str, &str) -> String) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let title = |text: &str| paint(BOLD, text);
+    let dim = |text: &str| paint(DIM, text);
+    let several = b.repositories > 1;
+    // In one repository its name is noise.
+    let place = |id: &str| {
+        let bare = id.split_once(':').filter(|(_, path)| !several && !path.is_empty());
+        safe(bare.map_or(id, |(_, path)| path))
+    };
+    let quote = |about: &Option<(String, String)>, indent: &str| {
+        about
+            .as_ref()
+            .map(|(said, at)| format!("{indent}{} {}", safe(said), dim(&format!("({})", safe(at)))))
+    };
+    let read = |r: &Reading| format!("     {}  {}", place(&r.id), dim(&r.why));
+
+    let languages: Vec<&str> = b.languages.iter().take(4).map(|(l, _)| l.as_str()).collect();
+    let across = if several {
+        format!(" in {}", plural(b.repositories, "repository"))
+    } else {
+        String::new()
+    };
+    out.push(format!(
+        "{}{across}, {} lines of code, mostly {}. As of {}.",
+        title(&plural(b.systems, "system")),
+        thousands(b.lines),
+        languages.join(", "),
+        date(b.as_of)
+    ));
+    out.extend(quote(&b.about, ""));
+
+    out.push(String::new());
+    out.push(title("Read in this order"));
+    let mut n = 0;
+    let mut number = || {
+        n += 1;
+        format!("{n:>2}.")
+    };
+    if !b.documents.is_empty() {
+        out.push(format!("{} The documents about the whole", number()));
+        out.extend(b.documents.iter().map(read));
+    }
+    for s in &b.steps {
+        let lines = dim(&format!("{} lines", thousands(s.lines)));
+        out.push(format!("{} {}  {lines}  {}", number(), title(&safe(&s.name)), s.why.join("; ")));
+        out.extend(quote(&s.about, "     "));
+        out.extend(s.read.iter().map(read));
+        if !s.ask.is_empty() {
+            out.push(dim(&format!("     ask {}", safe(&s.ask.join(" or ")))));
+        }
+    }
+
+    let mut section = |name: &str, note: &str, rows: Vec<String>| {
+        if !rows.is_empty() {
+            out.push(String::new());
+            out.push(format!("{}  {}", title(name), dim(note)));
+            out.extend(rows.into_iter().map(|r| format!("  {r}")));
+        }
+    };
+    let careful = b.careful.iter().map(|c| {
+        let mut why = vec![format!("{} in 180 days", plural(c.commits, "commit"))];
+        if c.fixes > 0 {
+            why.push(format!(
+                "{} of them {}",
+                c.fixes,
+                if c.fixes == 1 { "a fix" } else { "fixes" }
+            ));
+        }
+        why.push(if c.people == 1 {
+            "by 1 person".into()
+        } else {
+            format!("by {} people", c.people)
+        });
+        if c.users > 1 {
+            why.push(format!("{} files import it", c.users));
+        }
+        format!("{}  {}", place(&c.id), dim(&why.join(", ")))
+    });
+    section(
+        "Likely to need fixes next",
+        "most changed lately, recent changes counting more",
+        careful.collect(),
+    );
+    let orphans = b.orphans.iter().map(|o| {
+        let why = format!(
+            "{} files elsewhere import it, last change {}, by {}",
+            o.users,
+            date(o.last),
+            safe(&o.authors.join(", "))
+        );
+        format!("{}/  {}", place(&o.id), dim(&why))
+    });
+    section(
+        "Relied on, and hardly known any more",
+        "nearly all commits by people who changed nothing in 180 days",
+        orphans.collect(),
+    );
+    let entangled = b.entangled.iter().map(|e| {
+        let why = format!("{} commits, {}% of the rarer one's", e.commits, e.percent);
+        format!("{} and {}  {}", place(&e.a), place(&e.b), dim(&why))
+    });
+    section("Change together", "with nothing found that links them", entangled.collect());
+    let outdated = b.outdated.iter().map(|o| {
+        let mut why = Vec::new();
+        if !o.gone.is_empty() {
+            let list: Vec<String> =
+                o.gone.iter().take(3).map(|(p, l)| format!("{} (line {l})", safe(p))).collect();
+            let more = o.gone.len().saturating_sub(3);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            why.push(format!("mentions {}{more}, gone since", list.join(", ")));
+        }
+        if o.behind > 0 {
+            let since = o.changed.map(date).unwrap_or_default();
+            why.push(format!(
+                "{} to its code since it last changed, {since}",
+                plural(o.behind, "commit")
+            ));
+        }
+        format!("{}  {}", place(&o.id), dim(&why.join("; ")))
+    });
+    section("Documents likely to mislead", "", outdated.collect());
+    section("Not known", "", b.gaps.iter().map(|g| safe(g)).collect());
+    out.join("\n") + "\n"
+}
+
+/// 1.2k, 340k, 5.7M.
+fn thousands(n: usize) -> String {
+    let text = match n {
+        0..1_000 => return n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
+        10_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    };
+    text.replace(".0", "")
+}
+
+fn verb(kind: LinkKind) -> &'static str {
+    match kind {
+        LinkKind::Imports => "imports",
+        LinkKind::Calls => "calls",
+        LinkKind::Reaches => "reaches",
+        LinkKind::Together => "changes with",
     }
 }
 

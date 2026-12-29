@@ -313,6 +313,7 @@ fn text_of(reply: &Value) -> &str {
 #[test]
 fn agents_on_the_current_protocol() {
     let r = sample();
+    let name = r.dir.path().file_name().unwrap().to_str().unwrap();
     let call = |id, name: &str, args: Value| {
         modern(id, "tools/call", json!({ "name": name, "arguments": args }))
     };
@@ -328,12 +329,15 @@ fn agents_on_the_current_protocol() {
             call(7, "find", json!({ "query": "zzz" })),
             call(8, "nope", json!({})),
             call(9, "hot", json!({ "view": "risk" })),
+            call(12, "map", json!({ "in": format!("{name}:"), "why": true })),
+            call(13, "map", json!({ "in": "repo:nowhere" })),
+            call(14, "runs", json!({})),
             json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
             json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": { "_meta": {
             "io.modelcontextprotocol/protocolVersion": "1900-01-01" } } }),
         ],
     );
-    assert_eq!(got.len(), 11);
+    assert_eq!(got.len(), 14);
     assert_eq!(got[0]["result"]["supportedVersions"][0], "2026-07-28");
     for g in &got[..7] {
         assert_eq!(g["result"]["resultType"], "complete");
@@ -347,8 +351,12 @@ fn agents_on_the_current_protocol() {
     assert_eq!(got[6]["result"]["isError"], true);
     assert_eq!(got[7]["error"]["code"], -32602);
     assert!(text_of(&got[8]).contains("core"));
-    assert_eq!(got[9]["error"]["code"], -32602, "no version and no handshake");
-    assert_eq!(got[10]["error"]["code"], -32022);
+    assert!(text_of(&got[2]).contains("Read in this order"), "{}", text_of(&got[2]));
+    assert!(text_of(&got[9]).contains("imports lib.py"), "{}", text_of(&got[9]));
+    assert_eq!(got[10]["result"]["isError"], true);
+    assert!(text_of(&got[11]).contains("0 containers"));
+    assert_eq!(got[12]["error"]["code"], -32602, "no version and no handshake");
+    assert_eq!(got[13]["error"]["code"], -32022);
 }
 
 #[test]
@@ -364,6 +372,42 @@ fn agents_on_older_protocols() {
         ],
     );
     assert_eq!(got[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(got[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(got[1]["result"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(got[2]["error"]["code"], -32601);
+}
+
+#[test]
+fn wiring_says_what_it_knows_and_what_it_does_not() {
+    let r = Repo::new();
+    let compose = "services:\n  web:\n    build: ./web\n  ghost:\n    image: ${GHOST}\n";
+    r.commit(
+        "trunk",
+        &[
+            ("compose.yaml", compose),
+            ("web/main.py", "print(1)\n"),
+            ("web/Dockerfile", "FROM python\nCOPY . .\nCMD [\"python\", \"main.py\"]\n"),
+        ],
+        "init",
+        T,
+    );
+    let text = r.text(&["wiring", "--why"]);
+    assert!(text.contains(":web") && text.contains("compose.yaml:3 builds web"), "{text}");
+    assert!(text.contains("2 containers: 1 run code here (0 inferred)"), "{text}");
+    let text = r.text(&["wiring", "--unresolved"]);
+    assert!(text.contains("ghost") && !text.contains("/web "), "{text}");
+    let links = r.json(&["wiring"])["links"].as_array().unwrap().clone();
+    let outcomes: Vec<&str> = links.iter().map(|l| l["outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes, ["unresolved", "code"]);
+}
+
+#[test]
+fn systems_need_no_index() {
+    let r = Repo::new();
+    let hostile = r#"{"name": "x", "description": "a\u001b[2Jb"}"#;
+    r.commit("trunk", &[("web/package.json", hostile), ("web/a.js", "1\n")], "init", T);
+    let text = r.text(&["systems"]);
+    assert!(text.contains(":web") && text.contains("[2Jb"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert_eq!(r.json(&["systems"])["systems"][0]["dir"], "web");
+    assert!(!r.dir.path().join(".git/cgraph").exists());
 }

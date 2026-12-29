@@ -15,6 +15,7 @@ pub mod dag;
 pub mod flow;
 pub mod graph;
 pub mod heat;
+pub mod layers;
 pub mod lineage;
 pub mod partition;
 pub mod revert;

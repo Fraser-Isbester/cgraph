@@ -343,6 +343,7 @@ pub struct Flow {
     pub by_content: usize,
     pub direct: usize,
     /// Seconds from first authored commit to arrival, where git holds the evidence.
+    /// Not given when it would rest on too small a share of the arrivals.
     pub cycle_p50: Option<i64>,
     pub cycle_p90: Option<i64>,
     /// Share of arrivals the cycle time is based on.
@@ -369,6 +370,9 @@ pub struct BranchSummary {
 pub const STALE_AFTER: i64 = 90 * DAY;
 
 const RECENT: i64 = 90 * DAY;
+
+/// Share of arrivals that must show how long they took before a median is given.
+const MIN_COVERAGE: f64 = 0.02;
 
 impl RepoModel {
     /// Every branch but trunk itself, along with any others at exactly the same commit.
@@ -498,8 +502,11 @@ impl Model {
             out.arrivals_per_week = round(recent as f64 / weeks);
             out.cycle_coverage = round(cycles.len() as f64 / all as f64);
         }
-        out.cycle_p50 = percentile(&mut cycles, 50);
-        out.cycle_p90 = percentile(&mut cycles, 90);
+        // A few merges say nothing about the thousands of commits that came another way.
+        if out.cycle_coverage >= MIN_COVERAGE {
+            out.cycle_p50 = percentile(&mut cycles, 50);
+            out.cycle_p90 = percentile(&mut cycles, 90);
+        }
         out
     }
 
