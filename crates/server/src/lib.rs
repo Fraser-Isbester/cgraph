@@ -15,14 +15,17 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use cgraph_engine::atlas::Atlas;
+use cgraph_engine::git;
 use cgraph_engine::index::{self, Options};
 use cgraph_engine::model::Model;
+use cgraph_engine::survey::{self, Source};
 use cgraph_store::{Repo, Store};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
@@ -35,6 +38,18 @@ pub struct Config {
     /// Follow the indexed repositories as their refs move.
     pub watch: bool,
     pub poll: Duration,
+    /// A repository that is not in the store yet. Its systems can be looked at while its history
+    /// is indexed, which can take minutes.
+    pub first: Option<PathBuf>,
+}
+
+/// How far the first index is.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Indexing {
+    pub name: String,
+    pub done: usize,
+    pub total: usize,
+    pub error: Option<String>,
 }
 
 /// What browsers are told when something new is published.
@@ -49,16 +64,71 @@ pub struct App {
     /// With the generation it was loaded at.
     model: RwLock<(i64, Arc<Model>)>,
     tick: watch::Sender<Tick>,
+    /// Read from the repositories after the model is there, because it can take a while and
+    /// most pages do without. With the generation it is of.
+    atlas: watch::Sender<Option<(i64, Read)>>,
+    first: Option<PathBuf>,
+    /// `None` once there is an index.
+    indexing: watch::Sender<Option<Indexing>>,
     allowed_hosts: Vec<String>,
 }
 
+type Read = Result<Arc<Atlas>, String>;
+
 impl App {
-    pub fn new(generation: i64, model: Model, allowed_hosts: Vec<String>) -> Arc<App> {
-        Arc::new(App {
+    pub fn new(generation: i64, model: Model, config: &Config) -> Arc<App> {
+        let first = config.first.clone().filter(|_| model.repos.is_empty());
+        let indexing = first.as_ref().map(|path| Indexing {
+            name: git::open(path).map(|r| git::default_name(&r)).unwrap_or_default(),
+            done: 0,
+            total: 0,
+            error: None,
+        });
+        let app = Arc::new(App {
             model: RwLock::new((generation, Arc::new(model))),
             tick: watch::Sender::new(Tick { generation, pulse: vec![] }),
-            allowed_hosts,
-        })
+            atlas: watch::Sender::new(None),
+            first,
+            indexing: watch::Sender::new(indexing),
+            allowed_hosts: config.allowed_hosts.clone(),
+        });
+        app.survey();
+        app
+    }
+
+    /// Read the systems of the current model, on a thread of its own.
+    fn survey(self: &Arc<Self>) {
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let (generation, model) = app.model();
+            let before = app.atlas.borrow().clone().and_then(|(_, read)| read.ok());
+            let read = match &app.first {
+                Some(path) if model.repos.is_empty() => {
+                    let source = Source { path: path.clone(), ..Source::default() };
+                    survey::read(&[source]).map(Atlas::new)
+                }
+                _ => Atlas::of_model(&model, before.as_deref()),
+            };
+            let read = read.map(Arc::new).map_err(|e| format!("{e:#}"));
+            app.atlas.send_if_modified(|now| {
+                let newer = now.as_ref().is_none_or(|(g, _)| *g <= generation);
+                if newer {
+                    *now = Some((generation, read));
+                }
+                newer
+            });
+        });
+    }
+
+    /// Waits until the systems of the current model have been read.
+    async fn atlas(&self) -> (i64, Read) {
+        let wanted = self.model().0;
+        let mut atlas = self.atlas.subscribe();
+        let ready = atlas
+            .wait_for(|a| a.as_ref().is_some_and(|(g, _)| *g >= wanted))
+            .await
+            .map(|a| a.clone());
+        ready.ok().flatten().unwrap_or((wanted, Err("the server is stopping".into())))
     }
 
     fn model(&self) -> (i64, Arc<Model>) {
@@ -66,9 +136,10 @@ impl App {
     }
 
     /// Swap in a newer model and tell every open page.
-    pub fn publish(&self, generation: i64, model: Model) {
+    pub fn publish(self: &Arc<Self>, generation: i64, model: Model) {
         let pulse = pulse(&self.model().1, &model);
         *self.model.write().expect("no panics while held") = (generation, Arc::new(model));
+        self.survey();
         self.tick.send_replace(Tick { generation, pulse });
     }
 }
@@ -94,7 +165,9 @@ fn pulse(old: &Model, new: &Model) -> Vec<String> {
 pub fn serve(config: Config, ready: impl FnOnce(SocketAddr)) -> Result<()> {
     let mut store = cgraph_store::open_read_only(&config.store)?;
     let generation = store.generation()?;
-    let app = App::new(generation, Model::load(store.as_mut())?, config.allowed_hosts.clone());
+    let empty = config.first.is_some() && store.repos()?.is_empty();
+    let model = if empty { Model::build(Vec::new())? } else { Model::load(store.as_mut())? };
+    let app = App::new(generation, model, &config);
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
@@ -119,10 +192,14 @@ pub fn serve(config: Config, ready: impl FnOnce(SocketAddr)) -> Result<()> {
 }
 
 /// Reload whenever the store's generation moves, whoever moved it.
-fn follow(app: &App, config: &Config, mut store: Box<dyn Store>, mut seen: i64) {
+fn follow(app: &Arc<App>, config: &Config, mut store: Box<dyn Store>, mut seen: i64) {
     let mut troubles = HashMap::new();
+    let mut started = app.first.clone();
     loop {
-        std::thread::sleep(config.poll);
+        match started.take() {
+            Some(path) => index_first(app, config, &path),
+            None => std::thread::sleep(config.poll),
+        }
         if config.watch
             && let Err(e) = reindex(config, store.as_mut(), &mut troubles)
         {
@@ -133,12 +210,41 @@ fn follow(app: &App, config: &Config, mut store: Box<dyn Store>, mut seen: i64) 
             if now != seen {
                 app.publish(now, Model::load(store.as_mut())?);
                 seen = now;
+                app.indexing.send_replace(None);
             }
             Ok(())
         };
         if let Err(e) = reload() {
             eprintln!("reload: {e:#}");
         }
+    }
+}
+
+fn index_first(app: &App, config: &Config, path: &Path) {
+    let told = std::sync::Mutex::new(Instant::now());
+    let progress = |done: usize, total: usize| {
+        let mut told = told.lock().expect("no panics while held");
+        if done == 0 || told.elapsed() > Duration::from_millis(200) {
+            *told = Instant::now();
+            app.indexing.send_modify(|now| {
+                if let Some(now) = now {
+                    (now.done, now.total) = (done, total);
+                }
+            });
+        }
+    };
+    let run = || -> Result<()> {
+        let mut writer = cgraph_store::open(&config.store)?;
+        index::index(writer.as_mut(), path, &Options::default(), &progress)?;
+        Ok(())
+    };
+    if let Err(e) = run() {
+        eprintln!("index: {e:#}");
+        app.indexing.send_modify(|now| {
+            if let Some(now) = now {
+                now.error = Some(format!("{e:#}"));
+            }
+        });
     }
 }
 

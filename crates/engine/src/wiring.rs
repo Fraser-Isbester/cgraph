@@ -243,7 +243,7 @@ fn peers(
         let mut set = BTreeMap::new();
         for link in runs[*w].iter().map(|k| &links[k]).filter(|l| !l.init) {
             let image = |i: &str| {
-                let name = Name::parse(i).map_or(i.to_string(), |n| n.last().to_string());
+                let name = Name::parse(i).map_or(i.to_string(), |n| called(&n));
                 Peer::Image(name)
             };
             let sure = Certainty::Declared;
@@ -252,7 +252,8 @@ fn peers(
                     set.extend(systems.iter().map(|s| (Peer::System(s.clone()), *certainty)));
                 }
                 Outcome::External => drop(set.insert(image(&link.image), sure)),
-                Outcome::Wraps { base } => drop(set.insert(image(base), sure)),
+                // Its own name says more than that it is nginx underneath.
+                Outcome::Wraps { .. } => drop(set.insert(Peer::Image(link.workload.clone()), sure)),
                 Outcome::Unresolved { .. } => {
                     set.insert(Peer::Unresolved(link.workload.clone()), sure);
                 }
@@ -277,6 +278,16 @@ fn peers(
     match sets.as_slice() {
         [one] => one.iter().map(|(p, c)| (p.clone(), *c)).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// What people call an image: `redis`, `clickhouse-server`, but `temporalio/auto-setup`.
+fn called(image: &Name) -> String {
+    let last = image.last();
+    match image.namespace().last().map(String::as_str) {
+        None | Some("library" | "bitnami" | "bitnamilegacy") => last.to_string(),
+        Some(space) if last.starts_with(space) || space.starts_with(last) => last.to_string(),
+        Some(space) => show(&format!("{space}/{last}")),
     }
 }
 
@@ -834,11 +845,15 @@ impl<'a> Repo<'a> {
                 certainty = Certainty::Inferred;
             }
         }
-        // Everything is copied in, and what is built is not what the Dockerfile sits beside:
-        // more likely a helper.
-        let everything = file.copies.iter().any(|c| self.copied(context, c).as_deref() == Some(""));
+        // What the Dockerfile sits beside is copied in, and something else is built: more
+        // likely a helper.
+        let takes = |h: usize| {
+            let dir = self.systems[h].dir.as_str();
+            let copied = file.copies.iter().filter_map(|c| self.copied(context, c));
+            copied.into_iter().any(|c| c.is_empty() || c == dir)
+        };
         if let Some(home) = home.filter(|h| {
-            everything
+            takes(*h)
                 && !built.is_empty()
                 && !built.iter().any(|b| b.1 || b.0 == *h)
                 && !self.systems[*h].dir.is_empty()

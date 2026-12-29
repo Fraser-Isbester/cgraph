@@ -882,6 +882,15 @@ impl Out {
     }
 }
 
+fn verb(kind: LinkKind) -> &'static str {
+    match kind {
+        LinkKind::Imports => "imports",
+        LinkKind::Calls => "calls",
+        LinkKind::Reaches => "reaches",
+        LinkKind::Together => "changes with",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,14 +905,5 @@ mod tests {
     fn clipping_counts_characters() {
         assert_eq!(clip("héllo", 5), "héllo");
         assert_eq!(clip("héllo", 3), "…lo");
-    }
-}
-
-fn verb(kind: LinkKind) -> &'static str {
-    match kind {
-        LinkKind::Imports => "imports",
-        LinkKind::Calls => "calls",
-        LinkKind::Reaches => "reaches",
-        LinkKind::Together => "changes with",
     }
 }

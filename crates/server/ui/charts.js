@@ -2,9 +2,10 @@
 // names and commit messages come from repositories and are never treated as markup.
 
 const SVG = new Set(["svg", "g", "rect", "path", "line", "text", "circle"]);
+const namespace = "http://www.w3.org/2000/svg";
 
 export function h(tag, props = {}, ...children) {
-  const el = SVG.has(tag) ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  const el = SVG.has(tag) || props.transform ? document.createElementNS(namespace, tag) : document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (v == null || v === false) continue;
     if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
@@ -27,6 +28,8 @@ export const ago = (seconds) => {
 export const day = (t) => new Date(t * 1000).toISOString().slice(0, 10);
 export const moment = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ");
 export const count = (n) => n.toLocaleString("en");
+/** 1.2k, 340k, 5.7M. */
+export const short = (n) => (n < 1000 ? String(n) : n < 999_500 ? `${(n / 1000).toFixed(n < 9_950 ? 1 : 0)}k` : `${(n / 1e6).toFixed(1)}M`).replace(".0", "");
 
 const nice = (max) => {
   const unit = 10 ** Math.floor(Math.log10(Math.max(max, 1)));

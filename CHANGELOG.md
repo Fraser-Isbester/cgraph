@@ -10,6 +10,10 @@ a newer cgraph rebuilds an older index from git.
   activity, who works on them, and what they say about themselves. New, and its JSON may still change.
 - `cgraph wiring` follows Kubernetes, Helm, Kustomize, Compose and Terraform workloads to the image
   they run, what builds it, and the code inside, and says why when it cannot. New, and its JSON may still change.
+- The web page opens on a map of systems, whatever uses something above what it uses, linked by imports,
+  gRPC contracts, configuration and shared commits, each with where it was read. Every box opens, down to
+  files and the code map. `cgraph map` prints the same. New, and its JSON may still change.
+- `cgraph serve` in a repository without an index shows its systems at once, and how far indexing is.
 
 ## 1.0.0
 

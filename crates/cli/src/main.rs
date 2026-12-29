@@ -73,6 +73,15 @@ impl Target {
             .is_ok_and(|r| same(&git::default_store(&r), Path::new(&self.store)))
     }
 
+    /// Whether nothing has been indexed here yet.
+    #[cfg(feature = "serve")]
+    fn is_empty(&self) -> bool {
+        !Path::new(&self.store).exists()
+            || cgraph_store::open_read_only(&self.store)
+                .and_then(|mut s| s.repos())
+                .is_ok_and(|r| r.is_empty())
+    }
+
     pub fn refresh(&self) -> Result<()> {
         if let Some(home) = &self.home
             && !Path::new(&self.store).exists()
@@ -233,7 +242,11 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Mcp => mcp::run(&target, cli.frozen)?,
         #[cfg(feature = "serve")]
         Command::Serve { host, port, allow_host, no_watch } => {
-            if !cli.frozen {
+            // Nobody should have to wait minutes for a page that can already show something.
+            let first = target.home.clone().filter(|_| !cli.frozen && target.is_empty());
+            if first.is_some() {
+                cgraph_store::open(&target.store)?;
+            } else if !cli.frozen {
                 target.refresh()?;
             }
             if !host.is_loopback() {
@@ -248,6 +261,7 @@ fn run(cli: Cli) -> Result<bool> {
                 allowed_hosts: allow_host,
                 watch: !no_watch && !cli.frozen,
                 poll: std::time::Duration::from_secs(2),
+                first,
             };
             cgraph_server::serve(config, |addr| println!("cgraph is at http://{addr}"))?;
         }

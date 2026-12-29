@@ -43,6 +43,31 @@ git("checkout", "-qb", "ben/vat");
 commit({ "price.py": "def total(items):\n    return sum(items) + 1\n\ndef tax(x):\n    return x * 1.2\n" }, "Use VAT");
 git("checkout", "-q", "main");
 
+// Three services in one repository: the page calls the cart and pay, and both use money.
+const market = join(scratch, "market");
+const deployment = (name, env = "") => `apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: ${name}}\nspec:\n  template:\n    metadata: {labels: {app: ${name}}}\n    spec: {containers: [{name: c, image: market/${name}, env: [${env}]}]}\n---\napiVersion: v1\nkind: Service\nmetadata: {name: ${name}}\nspec: {selector: {app: ${name}}}\n`;
+mkdirSync(market);
+execFileSync("git", ["init", "-qb", "main", market]);
+for (const [path, text] of Object.entries({
+  "go.mod": "module ex.com/market\n",
+  "web/package.json": '{"name": "web", "description": "The shop <b>window</b>", "main": "index.js"}',
+  "web/index.js": "import { load } from './load.js';\nload(process.env.CART_ADDR);\n",
+  "web/load.js": "export const load = (at) => fetch(at);\n",
+  "web/Dockerfile": "FROM node\nCOPY . .\n",
+  "cart/README.md": "# Cart\n\nKeeps what somebody is about to buy.\n",
+  "cart/main.go": 'package main\n\nimport "ex.com/market/lib/money"\n\nfunc main() { money.Add() }\n',
+  "cart/Dockerfile": "FROM golang\nCOPY . .\n",
+  "pay/main.go": 'package main\n\nimport "ex.com/market/lib/money"\n\nfunc main() { money.Add() }\n',
+  "pay/Dockerfile": "FROM golang\nCOPY . .\n",
+  "lib/money/money.go": "package money\n\nfunc Add() {}\n",
+  "k8s/all.yaml": [deployment("web", "{name: CART_ADDR, value: 'cart:80'}"), deployment("cart", "{name: CACHE, value: 'redis://cache:6379'}"), deployment("pay")].join("---\n"),
+})) {
+  mkdirSync(join(market, path, ".."), { recursive: true });
+  writeFileSync(join(market, path), text);
+}
+execFileSync("git", ["-C", market, "add", "-A"]);
+execFileSync("git", ["-C", market, "-c", "user.name=Ana", "-c", "user.email=ana@example.com", "commit", "-qm", "Open the market"]);
+
 const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
 let server, files;
 
@@ -57,7 +82,7 @@ async function open(base, size = { width: 1360, height: 850 }, options = {}) {
 const shot = async (page, name) => { if (shots) await page.screenshot({ path: join(shots, `${name}.png`) }); };
 
 async function tour(base, name) {
-  const page = await open(base);
+  const page = await open(`${base}#/map`);
   await page.waitForFunction(() => window.cgraph?.settled && document.querySelectorAll(".rank li").length > 0);
   const lit = await page.evaluate(() => {
     // The frame has to be read in the same task that draws it.
@@ -152,7 +177,51 @@ async function tour(base, name) {
   await page.close();
 }
 
+/** From the first screen into one system and back. */
+async function systems(base, name) {
+  const page = await open(base);
+  const box = (label) => page.locator("#boxes a.box", { has: page.locator("text.name", { hasText: new RegExp(`^${label}$`) }) });
+  await box("web").waitFor();
+  await shot(page, `${name}-systems`);
+  const top = (label) => page.waitForFunction((l) => [...document.querySelectorAll("#boxes a.box")].find((b) => b.querySelector(".name").textContent === l)?.getBoundingClientRect().top, label).then((h) => h.jsonValue());
+  assert.ok(await top("web") < await top("cart"), "whoever uses something is above it");
+  await box("cart").click();
+  await page.getByRole("heading", { name: "cart", exact: true }).waitFor();
+  const panel = page.locator("#panel");
+  assert.match(await panel.innerText(), /Keeps what somebody is about to buy\.\s+cart\/README\.md/);
+  assert.match(await panel.innerText(), /Is reached by, in configuration \(1\)\s+web/);
+  await panel.locator("summary", { hasText: "web" }).click({ position: { x: 4, y: 10 } });
+  await panel.getByText(/CART_ADDR.*k8s\/all\.yaml/).waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("heading", { name: /systems$/ }).waitFor();
+  await box("web").focus();
+  await page.keyboard.press("Enter");
+  await page.getByText("The shop <b>window</b>").first().waitFor();
+  await panel.getByRole("link", { name: "Look inside" }).click();
+  await box("load.js").waitFor();
+  assert.equal(await page.locator("#boxes .wire").count(), 1, "index.js imports load.js");
+  await page.keyboard.press("Escape");
+  await box("cart").waitFor();
+  assert.deepEqual(page.problems, []);
+  await page.close();
+}
+
 try {
+  // Live, from nothing: the systems are there while the first index is made.
+  {
+    const one = spawn(cgraph, ["-C", market, "serve", "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      const base = await new Promise((done, fail) => {
+        one.on("exit", (code) => fail(new Error(`serve exited with ${code}`)));
+        one.stdout.on("data", (d) => { const m = /http:\/\/[^\s]+/.exec(d); if (m) done(m[0]); });
+      });
+      await systems(base, "live");
+      const page = await open(`${base}/#/map`);
+      await page.waitForFunction(() => window.cgraph?.map.nodes.length > 0);
+      await page.close();
+    } finally { one.kill(); }
+  }
+
   // Live.
   server = spawn(cgraph, ["-C", repo, "serve", "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
   const base = await new Promise((done, fail) => {
@@ -161,7 +230,7 @@ try {
   });
   await tour(base, "live");
 
-  const page = await open(base);
+  const page = await open(`${base}/#/map`);
   await page.waitForFunction(() => window.cgraph?.settled);
   commit({ "cart.py": "from price import total, tax\n\ndef checkout(items):\n    return tax(total(items)) + 0\n" }, "Round");
   await page.waitForFunction(() => [...window.cgraph.pulses.keys()].some((i) => window.cgraph.map.nodes[i].name === "checkout"), null, { polling: 50 });
@@ -230,7 +299,7 @@ try {
   assert.ok(await slow.locator("#found").isHidden(), "a search that was left opened itself again");
   await slow.close();
 
-  const small = await open(base, { width: 390, height: 780 });
+  const small = await open(`${base}/#/map`, { width: 390, height: 780 });
   await small.locator(".rank li").first().waitFor();
   assert.ok(await small.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the page scrolls sideways on a phone");
   await shot(small, "phone");
@@ -239,7 +308,7 @@ try {
   // Without WebGL the rest still has to work.
   const plain = await browser.newPage();
   await plain.addInitScript(() => { const get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (kind, ...a) { return kind === "webgl2" ? null : get.call(this, kind, ...a); }; });
-  await plain.goto(base);
+  await plain.goto(`${base}/#/map`);
   await plain.getByText("WebGL 2 is not available").waitFor();
   await plain.getByRole("link", { name: "Hot", exact: true }).click();
   await plain.locator("tbody tr").first().waitFor();
@@ -258,6 +327,9 @@ try {
   });
   await new Promise((done) => files.listen(0, "127.0.0.1", done));
   await tour(`http://127.0.0.1:${files.address().port}/demo/`, "static");
+  rmSync(out, { recursive: true });
+  execFileSync(cgraph, ["-C", market, "export", out]);
+  await systems(`http://127.0.0.1:${files.address().port}/demo/`, "static-");
   console.log("ok");
 } finally {
   await browser.close();

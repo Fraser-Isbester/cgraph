@@ -4,8 +4,10 @@
 //! [`View`] gathers those links between as many boxes as fit on a screen: systems at the top,
 //! directories and files inside a system.
 
-use crate::model::DAY;
-use crate::survey::{self, Activity, Ground, Kind, Log, Past, RepoFacts, Survey, System};
+use crate::model::{DAY, Model};
+use crate::survey::{
+    self, Activity, Ground, Kind, Log, Past, RepoFacts, Source, Survey, System, order,
+};
 use crate::wiring::{self, Certainty, Peer, Wiring};
 use anyhow::{Result, bail};
 use cgraph_core::coupling;
@@ -19,6 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Boxes in one view. More than this and nobody reads them.
 const MAX_NODES: usize = 36;
+/// Fewer inside a system, where nearly everything is linked.
+const MAX_INSIDE: usize = 24;
 /// Commits that touch more systems than this are sweeps and connect nothing in particular.
 const MAX_TOGETHER: usize = 8;
 const MIN_TOGETHER: u32 = 5;
@@ -129,6 +133,8 @@ pub struct View {
     pub unread: Vec<(String, usize)>,
     /// Examples, tests and tools that are not shown: systems, or files.
     pub hidden: usize,
+    /// Repositories in the index that could not be read.
+    pub missing: Vec<String>,
 }
 
 /// A file or directory.
@@ -173,9 +179,39 @@ pub struct Atlas {
     calls: Vec<Call>,
     /// By system, with the commits that both changed in.
     together: Vec<(usize, usize, coupling::Pair)>,
+    missing: Vec<String>,
 }
 
 impl Atlas {
+    /// The repositories of an index, read from where they were indexed. `before` is an earlier
+    /// answer for the same ones, which makes this faster.
+    pub fn of_model(model: &Model, before: Option<&Atlas>) -> Result<Atlas> {
+        let (mut sources, mut missing) = (Vec::new(), Vec::new());
+        for r in &model.repos {
+            let source = Source {
+                path: r.repo.location.clone().into(),
+                name: Some(r.repo.name.clone()),
+                trunk: r.repo.trunk_pinned.then(|| r.repo.trunk_name.clone()),
+            };
+            // An index can be moved, or shared, without what it was made from.
+            match git2::Repository::open(&source.path) {
+                Ok(_) => sources.push(source),
+                Err(_) => missing.push(r.repo.name.clone()),
+            }
+        }
+        if sources.is_empty() {
+            bail!(
+                "systems are read from the repositories themselves, and they are no longer \
+                 where they were indexed: {}",
+                missing.join(", ")
+            );
+        }
+        let logs = before.into_iter().flat_map(|b| b.repos.iter().zip(&b.logs));
+        let logs: Vec<(&str, &Log)> =
+            logs.map(|(r, log)| (r.facts.location.as_str(), log)).collect();
+        Ok(Atlas { missing, ..Atlas::new(survey::read_again(&sources, &logs)?) })
+    }
+
     pub fn new(ground: Ground) -> Atlas {
         let survey = survey::survey(&ground);
         let wiring = wiring::wiring(&ground);
@@ -236,8 +272,16 @@ impl Atlas {
             .collect();
         uses.extend(declared(&ground, &repos));
         let calls = calls(&ground, &repos);
-        let mut atlas =
-            Atlas { survey, wiring, repos, logs: ground.logs, uses, calls, together: Vec::new() };
+        let mut atlas = Atlas {
+            survey,
+            wiring,
+            repos,
+            logs: ground.logs,
+            uses,
+            calls,
+            together: Vec::new(),
+            missing: Vec::new(),
+        };
         atlas.together = atlas.changing_together();
         atlas
     }
@@ -298,6 +342,32 @@ impl Atlas {
                 self.inside(r, dir, all)
             }
         }
+    }
+
+    /// The view of everything and of what can be opened from there, nearest first, until there
+    /// are `limit`. Keyed by scope, which is empty for everything.
+    pub fn views(&self, limit: usize) -> Vec<(String, View)> {
+        let top = self.top(None, false);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut waiting: Vec<String> = Vec::new();
+        let mut out: Vec<(String, View)> = vec![(String::new(), top)];
+        let mut at = 0;
+        while at < out.len() {
+            let view = &out[at].1;
+            let up = view.trail.iter().map(|(id, _)| id.clone());
+            let nodes = up.chain(view.nodes.iter().filter_map(|n| n.opens.clone()));
+            waiting.extend(nodes.filter(|id| seen.insert(id.clone())));
+            at += 1;
+            if at == out.len() {
+                let room = limit.saturating_sub(out.len());
+                waiting.truncate(room);
+                out.par_extend(waiting.par_drain(..).filter_map(|id| {
+                    let view = self.view(Some(&id), false).ok()?;
+                    Some((id, view))
+                }));
+            }
+        }
+        out
     }
 
     fn top(&self, scope: Option<(usize, &str)>, all: bool) -> View {
@@ -411,6 +481,7 @@ impl Atlas {
             uses: used.finish(name),
             unread: by_size(unread),
             hidden,
+            missing: self.missing.clone(),
             ..sketch.finish()
         }
     }
@@ -568,6 +639,7 @@ impl Atlas {
             uses: used.finish(|n| n),
             unread: by_size(unread),
             hidden,
+            missing: self.missing.clone(),
             ..sketch.finish()
         })
     }
@@ -605,17 +677,30 @@ impl Atlas {
         }
     }
 
-    /// The way down to a place, through systems and groups that have views of their own.
+    /// The way down to a place, through the places on it that have something to show.
     fn trail(&self, r: usize, dir: &str) -> Vec<(String, String)> {
         let repo = &self.repos[r];
-        let mut out = vec![(self.id(r, ""), repo.facts.name.clone())];
+        let name = &repo.facts.name;
+        let mut out = Vec::new();
+        // The only repository is the same as everything.
+        if self.repos.len() > 1 || dir.is_empty() {
+            out.push((self.id(r, ""), name.clone()));
+        }
         let mut at = String::new();
+        let mut skipped = String::new();
         for part in dir.split('/').filter(|p| !p.is_empty()) {
             if !at.is_empty() {
                 at.push('/');
             }
             at.push_str(part);
-            out.push((self.id(r, &at), part.to_string()));
+            skipped.push_str(part);
+            let below = |s: &&System| s.repo == *name && survey::is_within(&s.dir, &at);
+            let several = self.survey.systems.iter().filter(below).take(2).count() > 1;
+            if at == dir || several || self.owner(repo, &at).is_some() {
+                out.push((self.id(r, &at), std::mem::take(&mut skipped)));
+            } else {
+                skipped.push('/');
+            }
         }
         out
     }
@@ -649,7 +734,7 @@ impl Atlas {
                     _ => format!("{}/", g.dir),
                 },
                 kind: g.kind,
-                opens: Some(self.id(g.repo, &g.dir)).filter(|_| g.kind != BoxKind::Rest),
+                opens: (g.kind != BoxKind::Rest).then(|| self.id(g.repo, &g.dir)),
                 holds: members.len(),
                 lines: members.iter().map(|s| s.lines).sum(),
                 languages: by_size(languages),
@@ -726,7 +811,7 @@ impl Atlas {
                 _ => below.to_string(),
             },
             kind: g.kind,
-            opens: Some(self.id(g.repo, &g.dir)).filter(|_| g.kind == BoxKind::Directory),
+            opens: (g.kind == BoxKind::Directory).then(|| self.id(g.repo, &g.dir)),
             holds: g.units.len(),
             lines: g.units.iter().map(|u| units[*u].weight).sum(),
             languages: by_size(languages),
@@ -755,7 +840,7 @@ impl Atlas {
             id: self.id(index, ""),
             name: r.facts.name.clone(),
             kind: BoxKind::Repository,
-            opens: Some(self.id(index, "")).filter(|_| !r.files.is_empty()),
+            opens: (!r.files.is_empty()).then(|| self.id(index, "")),
             holds: r.files.len(),
             lines: r.files.iter().map(|f| f.lines).sum(),
             languages: Vec::new(),
@@ -775,7 +860,7 @@ impl Atlas {
 fn by_size(counts: BTreeMap<&str, usize>) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> =
         counts.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    order(&mut out);
     out
 }
 
@@ -1074,6 +1159,7 @@ impl Sketch {
             uses: Vec::new(),
             unread: Vec::new(),
             hidden: 0,
+            missing: Vec::new(),
         }
     }
 }
@@ -1096,7 +1182,7 @@ struct Group {
     weight: usize,
 }
 
-/// Divide the units under some directories into at most [`MAX_NODES`] boxes, by opening the
+/// Divide the units under some directories into a few dozen boxes at most, by opening the
 /// heaviest directory as long as what is in it fits.
 fn cut(units: &[Unit], start: Vec<(usize, String)>, files: bool) -> Vec<Group> {
     let group = |repo: usize, dir: String, members: Vec<usize>, kind: BoxKind| {
@@ -1105,6 +1191,7 @@ fn cut(units: &[Unit], start: Vec<(usize, String)>, files: bool) -> Vec<Group> {
     };
     let closed = if files { BoxKind::Directory } else { BoxKind::Group };
     let alone = if files { BoxKind::File } else { BoxKind::Program };
+    let most = if files { MAX_INSIDE } else { MAX_NODES };
     let mut out: Vec<Group> = Vec::new();
     for (repo, dir) in start {
         let members: Vec<usize> = (0..units.len())
@@ -1167,7 +1254,7 @@ fn cut(units: &[Unit], start: Vec<(usize, String)>, files: bool) -> Vec<Group> {
                 .max_by_key(|(_, g)| (g.weight, std::cmp::Reverse(&g.dir)))
                 .map(|(i, _)| i)
         };
-        let room = MAX_NODES + 1 - out.len();
+        let room = (most + 1).saturating_sub(out.len());
         if let Some(at) = heaviest(&stuck) {
             let opened = open(&out[at]);
             // A directory of nothing but files is a good box as it is, unless it is all there
@@ -1182,7 +1269,7 @@ fn cut(units: &[Unit], start: Vec<(usize, String)>, files: bool) -> Vec<Group> {
             continue;
         }
         // With little else to see, a part of what is in one is better than nothing.
-        if out.len() > first.max(MAX_NODES / 4) || out.iter().any(|g| g.kind == BoxKind::Rest) {
+        if out.len() > first.max(most / 4) || out.iter().any(|g| g.kind == BoxKind::Rest) {
             break;
         }
         let Some(at) = heaviest(&HashSet::new()) else { break };

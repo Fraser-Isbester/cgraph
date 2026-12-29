@@ -478,7 +478,8 @@ impl Index {
         let (repo, dir) = self.modules.iter().find_map(|(m, repo, dir)| {
             let rest = import.strip_prefix(m.as_str())?;
             let whole = rest.is_empty() || rest.starts_with('/');
-            Some((*repo, join(dir, rest.trim_start_matches('/'))?)).filter(|_| whole)
+            let found = (*repo, join(dir, rest.trim_start_matches('/'))?);
+            whole.then_some(found)
         })?;
         self.dirs[repo].contains(&dir).then_some((repo, dir))
     }

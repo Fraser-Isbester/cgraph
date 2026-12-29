@@ -20,6 +20,7 @@ const live = {
   isStatic: false,
   overview: (halfLife) => get(`api/overview?half_life_days=${halfLife}`),
   map: () => get("api/map"),
+  systems: (id) => get(`api/systems?${new URLSearchParams({ id })}`),
   hot: (o) => get(`api/hot?${new URLSearchParams(o)}`),
   detail: (id, halfLife) => get(`api/detail?${new URLSearchParams({ id, half_life_days: halfLife })}`),
   source: (id, halfLife) => get(`api/source?${new URLSearchParams({ id, half_life_days: halfLife })}`),
@@ -32,7 +33,7 @@ const live = {
    * Calls `show` whenever the index is not the one last shown, one call at a time, and again
    * until it succeeds. Reports whether the page is up to date with a server it can reach.
    */
-  follow(show, onState) {
+  follow(show, onState, onIndexing) {
     const events = new EventSource("api/events");
     let shown = null, latest = null, busy = false;
     const report = (ok) => onState(ok && events.readyState === EventSource.OPEN);
@@ -55,6 +56,7 @@ const live = {
       }
       busy = false;
     };
+    events.addEventListener("indexing", (e) => onIndexing(JSON.parse(e.data)));
     events.onopen = () => report(!busy);
     events.onerror = () => report(false);
     events.onmessage = (e) => { latest = JSON.parse(e.data); catchUp(); };
@@ -72,6 +74,11 @@ const exported = {
   isStatic: true,
   overview: () => file("overview"),
   map: () => file("map"),
+  async systems(id) {
+    const at = (await file("systems-ids")).indexOf(id);
+    if (at < 0) throw new Error(id ? "This export does not go that deep. A live server does." : "The repositories were not there when this was exported, so it has no systems.");
+    return (await file(`systems-${Math.floor(at / SHARD)}`))[id];
+  },
   async hot({ lens, level, q, limit }) {
     const rows = await file(`hot-${lens}-${level}`);
     const needle = (q ?? "").toLowerCase();

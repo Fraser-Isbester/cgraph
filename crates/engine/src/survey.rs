@@ -185,6 +185,12 @@ pub struct Ground {
 }
 
 pub fn read(sources: &[Source]) -> Result<Ground> {
+    read_again(sources, &[])
+}
+
+/// The same, without reading commits again that are in `before`: history is what takes long,
+/// and most of it never changes.
+pub(crate) fn read_again(sources: &[Source], before: &[(&str, &Log)]) -> Result<Ground> {
     let mut names: HashSet<String> = sources.iter().filter_map(|s| s.name.clone()).collect();
     let (mut tips, mut logs) = (Vec::new(), Vec::new());
     for source in sources {
@@ -202,10 +208,11 @@ pub fn read(sources: &[Source]) -> Result<Ground> {
         });
         names.insert(name.clone());
         let mut tip = read_tip(&repo, refs.trunk)?;
+        let known = before.iter().find(|(l, _)| *l == location).map(|(_, log)| *log);
+        logs.push(log(&repo, refs.trunk, known)?);
         tip.facts.name = name;
         tip.facts.location = location;
         tip.facts.trunk = refs.trunk_name;
-        logs.push(log(&repo, refs.trunk)?);
         tips.push(tip);
     }
     Ok(Ground { tips, logs })
@@ -455,7 +462,7 @@ pub(crate) fn systems_of(tip: &Tip, unowned: &mut Tally) -> Vec<System> {
     }
     for (s, l) in systems.iter_mut().zip(languages) {
         s.languages = l.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
-        s.languages.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        order(&mut s.languages);
     }
     systems
 }
@@ -540,9 +547,14 @@ pub(crate) struct Log {
     pub changes: Vec<Change>,
     /// Time of the newest commit of any kind.
     pub newest: i64,
+    /// Commits that count for nothing here, and their time.
+    quiet: HashMap<Oid, i64>,
+    boundary: HashSet<Oid>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Change {
+    id: Oid,
     pub time: i64,
     pub author: u32,
     /// Index into `Log::paths`, sorted.
@@ -580,42 +592,69 @@ impl Log {
     }
 }
 
-fn log(repo: &Repository, trunk: Option<Oid>) -> Result<Log> {
-    let mut out = Log::default();
-    let Some(trunk) = trunk else { return Ok(out) };
+fn log(repo: &Repository, trunk: Option<Oid>, before: Option<&Log>) -> Result<Log> {
     let boundary = git::shallow_boundary(repo)?;
+    // The oldest commits of a shallow clone look different once there is more.
+    let before = before.filter(|b| b.boundary == boundary);
+    let mut out = Log { boundary, ..Log::default() };
+    let Some(trunk) = trunk else { return Ok(out) };
     let mut walk = repo.revwalk()?;
     walk.push(raw(trunk))?;
     let commits: Vec<Oid> = walk.map(|id| Ok(oid(id?))).collect::<Result<_>>()?;
-    let read = with_repo(repo.path(), &commits, |repo, id| {
+
+    let known: HashMap<Oid, &Change> =
+        before.into_iter().flat_map(|b| &b.changes).map(|c| (c.id, c)).collect();
+    let quiet = |id: &Oid| before.and_then(|b| b.quiet.get(id));
+    let fresh: Vec<Oid> = commits
+        .iter()
+        .filter(|id| !known.contains_key(*id) && quiet(id).is_none())
+        .copied()
+        .collect();
+    let read = with_repo(repo.path(), &fresh, |repo, id| {
         let c = repo.find_commit(raw(*id))?;
         let time = c.time().seconds();
         let author = c.author();
         let name = String::from_utf8_lossy(author.name_bytes()).trim().to_string();
         let email = String::from_utf8_lossy(author.email_bytes()).to_lowercase();
         let mut paths = Vec::new();
-        if c.parent_count() > 1 || boundary.contains(id) || is_bot(&name, &email) {
-            return Ok((time, name, paths));
+        if c.parent_count() > 1 || out.boundary.contains(id) || is_bot(&name, &email) {
+            return Ok((*id, (time, name, paths)));
         }
         let before = c.parents().next().map(|p| p.tree()).transpose()?;
         changed(repo, before.as_ref(), Some(&c.tree()?), &mut String::new(), &mut |path| {
             paths.push(path.to_string());
         })?;
-        Ok((time, name, paths))
+        Ok((*id, (time, name, paths)))
     })?;
-    let (mut paths, mut authors) = (HashMap::new(), HashMap::new());
+    let mut read: HashMap<Oid, (i64, String, Vec<String>)> = read.into_iter().collect();
+
+    let numbered = |list: &[String]| -> HashMap<String, u32> {
+        list.iter().enumerate().map(|(i, text)| (text.clone(), i as u32)).collect()
+    };
+    let mut paths = before.map_or(HashMap::new(), |b| numbered(&b.paths));
+    let mut authors = before.map_or(HashMap::new(), |b| numbered(&b.authors));
     let number = |known: &mut HashMap<String, u32>, text: String| {
         let next = known.len() as u32;
         *known.entry(text).or_insert(next)
     };
-    for (time, name, touched) in read {
+    for id in commits {
+        if let Some(change) = known.get(&id) {
+            out.newest = out.newest.max(change.time);
+            out.changes.push((*change).clone());
+            continue;
+        }
+        let (time, name, touched) = match read.remove(&id) {
+            Some(new) => new,
+            None => (quiet(&id).copied().unwrap_or_default(), String::new(), Vec::new()),
+        };
         out.newest = out.newest.max(time);
         if touched.is_empty() {
+            out.quiet.insert(id, time);
             continue;
         }
         let mut files: Vec<u32> = touched.into_iter().map(|p| number(&mut paths, p)).collect();
         files.sort_unstable();
-        out.changes.push(Change { time, author: number(&mut authors, name), files });
+        out.changes.push(Change { id, time, author: number(&mut authors, name), files });
     }
     let in_order = |known: HashMap<String, u32>| {
         let mut all: Vec<(String, u32)> = known.into_iter().collect();
@@ -670,6 +709,15 @@ fn changed(
         dir.truncate(len);
     }
     Ok(())
+}
+
+/// Largest first, but schemas after programs: a service in fifty lines of Go next to its copy of
+/// everybody's `.proto` files is a Go service.
+pub(crate) fn order(languages: &mut [(String, usize)]) {
+    let schema = |l: &str| matches!(l, "Protobuf" | "Thrift" | "SQL");
+    languages.sort_by(|a, b| {
+        schema(&a.0).cmp(&schema(&b.0)).then(b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
+    });
 }
 
 #[cfg(test)]

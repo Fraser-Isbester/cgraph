@@ -145,11 +145,12 @@ pub fn display_name(repo: &str, dir: &str) -> String {
     }
 }
 
-/// The first sentences of prose in a README, past the title, badges and markup.
+/// What a README says its subject is: the first sentence of the first paragraph that is about
+/// that, and not about how to build it.
 pub fn readme_summary(text: &str) -> Option<String> {
     let mut fenced = false;
-    let mut out = String::new();
-    for line in text.lines().take(120) {
+    let mut paragraph = String::new();
+    for line in text.lines().take(120).chain([""]) {
         let line = line.trim();
         if line.starts_with("```") || line.starts_with("~~~") {
             fenced = !fenced;
@@ -161,19 +162,126 @@ pub fn readme_summary(text: &str) -> Option<String> {
             || line.starts_with("[!")
             || line.starts_with("..")
             || line.chars().next().is_some_and(|c| c.is_ascii_digit());
-        if markup {
-            if out.is_empty() {
-                continue;
+        if !markup {
+            if !paragraph.is_empty() {
+                paragraph.push(' ');
             }
-            break;
+            paragraph.push_str(line);
+            continue;
         }
-        if !out.is_empty() {
-            out.push(' ');
+        if !paragraph.is_empty() {
+            let whole = std::mem::take(&mut paragraph);
+            let said = first_sentence(&strip_links(&whole));
+            if describes(&said) && !is_menu(&whole) {
+                return Some(said);
+            }
         }
-        out.push_str(line);
+        // From here on it is about working on it, whatever the words.
+        let title = line.trim_start_matches('#');
+        if title.len() < line.len() && is_how_to(title) {
+            return None;
+        }
     }
-    let out = first_sentence(&strip_links(&out));
-    (out.split_whitespace().count() >= 3).then_some(out)
+    None
+}
+
+fn is_how_to(title: &str) -> bool {
+    let title = title.trim().to_ascii_lowercase();
+    let first = title.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty());
+    first.is_some_and(|w| {
+        matches!(
+            w,
+            "install"
+                | "installing"
+                | "installation"
+                | "build"
+                | "building"
+                | "develop"
+                | "developing"
+                | "development"
+                | "prerequisites"
+                | "requirements"
+                | "setup"
+                | "usage"
+                | "running"
+                | "run"
+                | "test"
+                | "testing"
+                | "tests"
+                | "contributing"
+                | "license"
+                | "local"
+                | "quickstart"
+                | "getting"
+                | "deploy"
+                | "deployment"
+        )
+    })
+}
+
+/// Links in a row, as many put under the title.
+fn is_menu(paragraph: &str) -> bool {
+    let links = paragraph.matches("](").count() + paragraph.matches("<a ").count();
+    let mut plain = String::new();
+    let mut depth = 0;
+    for c in paragraph.replace("&nbsp;", " ").replace("&bull;", " ").chars() {
+        match c {
+            '[' | '(' | '<' => depth += 1,
+            ']' | ')' | '>' => depth -= 1,
+            c if depth <= 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let words = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
+    links > 1 && words < 2 * links
+}
+
+/// Whether a sentence can say what something is. Instructions, pointers to other documents and
+/// what introduces a list or a command cannot.
+fn describes(said: &str) -> bool {
+    let first = said.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    let lower = said.to_ascii_lowercase();
+    said.split_whitespace().count() >= 3
+        && !said.ends_with(':')
+        && !matches!(
+            first.to_ascii_lowercase().as_str(),
+            "run"
+                | "install"
+                | "first"
+                | "to"
+                | "make"
+                | "please"
+                | "see"
+                | "if"
+                | "warning"
+                | "note"
+                | "use"
+                | "before"
+                | "you"
+                | "copied"
+                | "download"
+                | "clone"
+                | "follow"
+                | "when"
+                | "after"
+                | "once"
+                | "ensure"
+                | "check"
+                | "we"
+                | "start"
+                | "execute"
+        )
+        && !["for more ", "for information", "for details", "for documentation"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        && ![
+            "this project uses ",
+            "this project was bootstrapped",
+            "this website is built",
+            "this project was generated",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 /// `[text](target)` as `text`, without emphasis marks.
@@ -257,5 +365,11 @@ mod tests {
                     in Redis. It is\nwritten in C#.\n\n## Build\n";
         assert_eq!(readme_summary(text).as_deref(), Some("The cart service keeps carts in Redis."));
         assert_eq!(readme_summary("# Only a title\n"), None);
+        let text = "# Pay\n\nRun this to restore the dependencies:\n\n```\nmake\n```\n\nPay charges cards.\n";
+        assert_eq!(readme_summary(text).as_deref(), Some("Pay charges cards."));
+        let text =
+            "[Docs](a) &nbsp; • [Getting Started](b) • [Chat about it](c)\n\nPay charges cards.";
+        assert_eq!(readme_summary(text).as_deref(), Some("Pay charges cards."));
+        assert_eq!(readme_summary("# Pay\n\n## Building\n\nThe image needs Docker.\n"), None);
     }
 }

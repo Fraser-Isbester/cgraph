@@ -10,6 +10,7 @@ use git2::{ObjectType, Repository, TreeWalkMode, TreeWalkResult};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Commits per transaction. A crash repeats at most this much work.
@@ -216,14 +217,18 @@ fn append(
     progress: Progress,
 ) -> Result<()> {
     let cache = OutlineCache::default();
-    let mut done = 0;
+    let done = AtomicUsize::new(0);
     progress(0, fresh.len());
     for batch in fresh.chunks(BATCH) {
-        let commits =
-            with_repo(repo.path(), batch, |r, id| diff::commit(r, &cache, boundary, *id))?;
+        let commits = with_repo(repo.path(), batch, |r, id| {
+            let commit = diff::commit(r, &cache, boundary, *id);
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if done % 16 == 0 || done == fresh.len() {
+                progress(done, fresh.len());
+            }
+            commit
+        })?;
         store.append(name, &commits)?;
-        done += batch.len();
-        progress(done, fresh.len());
     }
     Ok(())
 }
