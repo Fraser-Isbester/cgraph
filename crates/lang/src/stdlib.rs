@@ -212,8 +212,190 @@ pub fn contains(language: Language, head: &str) -> bool {
         // Import paths outside the standard library start with a domain.
         Language::Go => !head.split('/').next().unwrap_or(head).contains('.'),
         Language::Rust => RUST.contains(&head),
+        _ => head.starts_with("node:") || NODE.binary_search(&head).is_ok(),
     }
 }
+
+/// Names that need no import and are not the project's own.
+pub fn is_builtin(language: Language, name: &str) -> bool {
+    let names: &[&str] = match language {
+        Language::Go => &[
+            "any", "bool", "byte", "error", "float32", "float64", "int", "int32", "int64", "len",
+            "rune", "string", "uint", "uint32", "uint64", "uint8",
+        ],
+        Language::Python => &[
+            "bool",
+            "bytearray",
+            "bytes",
+            "dict",
+            "enumerate",
+            "float",
+            "frozenset",
+            "int",
+            "list",
+            "map",
+            "object",
+            "open",
+            "range",
+            "reversed",
+            "set",
+            "sorted",
+            "str",
+            "tuple",
+            "zip",
+        ],
+        Language::Rust => &[
+            "BTreeMap", "BTreeSet", "HashMap", "HashSet", "Instant", "Path", "PathBuf", "String",
+            "Vec", "VecDeque", "str",
+        ],
+        _ => &[
+            "Array",
+            "Buffer",
+            "Date",
+            "Error",
+            "JSON",
+            "Map",
+            "Math",
+            "Number",
+            "Object",
+            "Promise",
+            "RegExp",
+            "Request",
+            "Response",
+            "Set",
+            "String",
+            "Symbol",
+            "URL",
+            "URLSearchParams",
+            "WeakMap",
+            "console",
+            "document",
+            "fetch",
+            "localStorage",
+            "navigator",
+            "process",
+            "window",
+        ],
+    };
+    names.contains(&name)
+}
+
+/// The value inside, or the same again: `client.clone()`, `client.lock().unwrap()`.
+pub fn gives_itself(method: &str) -> bool {
+    [
+        "as_deref",
+        "as_deref_mut",
+        "as_mut",
+        "as_ref",
+        "await",
+        "borrow",
+        "borrow_mut",
+        "clone",
+        "cloned",
+        "context",
+        "copied",
+        "expect",
+        "lock",
+        "map_err",
+        "ok",
+        "ok_or",
+        "ok_or_else",
+        "read",
+        "take",
+        "to_owned",
+        "unwrap",
+        "unwrap_or_default",
+        "with_context",
+        "write",
+    ]
+    .contains(&method)
+}
+
+/// Methods of lists and maps that return an element.
+pub fn gives_element(method: &str) -> bool {
+    [
+        "at",
+        "find",
+        "first",
+        "get",
+        "get_mut",
+        "last",
+        "last_mut",
+        "next",
+        "pop",
+        "pop_back",
+        "pop_front",
+        "popleft",
+        "remove",
+        "shift",
+    ]
+    .contains(&method)
+}
+
+/// Methods of lists and maps that return as many.
+pub fn gives_all(method: &str) -> bool {
+    [
+        "clone",
+        "collect",
+        "copy",
+        "drain",
+        "filter",
+        "into_iter",
+        "into_values",
+        "iter",
+        "iter_mut",
+        "rev",
+        "slice",
+        "to_vec",
+        "values",
+        "values_mut",
+    ]
+    .contains(&method)
+}
+
+/// Node.js modules, sorted.
+const NODE: &[&str] = &[
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "timers",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
 
 /// Method names too common in standard libraries to attribute to the one place a
 /// repository happens to define them.

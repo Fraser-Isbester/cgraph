@@ -431,7 +431,8 @@ impl Out {
                         "new_commits": r.new_commits, "pruned_commits": r.pruned_commits,
                         "total_commits": r.total_commits, "changed_files": r.changed_files,
                         "removed_files": r.removed_files, "unchanged": r.unchanged,
-                        "shallow": r.shallow, "seconds": r.elapsed.as_secs_f64(),
+                        "shallow": r.shallow, "named_files": r.named_files,
+                        "strange_files": r.strange_files, "seconds": r.elapsed.as_secs_f64(),
                     })
                 })
                 .collect();
@@ -450,6 +451,14 @@ impl Out {
                 parts.push(format!("{} files changed on {}", r.changed_files, safe(&r.trunk_name)));
                 parts.push(format!("{} branch tips", r.branches));
                 self.line(&format!("{name}: {} in {took}", parts.join(", ")))?;
+            }
+            if r.named_files > 0 {
+                let others = match r.strange_files {
+                    0 => String::new(),
+                    n => format!(", without {n} that are not like that on {}", safe(&r.trunk_name)),
+                };
+                let files = r.named_files;
+                self.line(&format!("  links of {files} files taken from the index{others}"))?;
             }
             if r.shallow {
                 self.line(

@@ -110,7 +110,7 @@ pub enum Provenance {
     Lockfile,
     /// Resolved into committed vendored source.
     Vendor,
-    /// Supplied by a compiler-grade index (SCIP, LSIF). Nothing in v1 produces this.
+    /// Read from a compiler's own index (SCIP).
     Index,
 }
 
@@ -156,6 +156,11 @@ impl EdgeSet {
         for (&key, &theirs) in &other.edges {
             self.edges.entry(key).and_modify(|ours| *ours = join(*ours, theirs)).or_insert(theirs);
         }
+    }
+
+    /// Take back what turned out not to hold. Unlike everything else here, this removes edges.
+    pub fn retain(&mut self, mut keep: impl FnMut(NodeIx, NodeIx, EdgeKind, Evidence) -> bool) {
+        self.edges.retain(|&(s, d, k), e| keep(s, d, k, *e));
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (NodeIx, NodeIx, EdgeKind, Evidence)> + '_ {

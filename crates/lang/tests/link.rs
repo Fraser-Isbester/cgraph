@@ -1,60 +1,10 @@
+mod common;
+
+use common::{edges, graph, has, sources};
+
 use cgraph_core::graph::{Adjacency, Direction, EdgeKind, EdgeSet, Provenance};
-use cgraph_lang::link::{CodeGraph, EdgeProvider, ProjectFile, SourceFile, link};
+use cgraph_lang::link::{CodeGraph, EdgeProvider, link};
 use cgraph_lang::manifest;
-use cgraph_lang::outline::{Detail, Language, outline};
-use std::sync::Arc;
-
-/// `("repo:path", source)` pairs.
-fn sources(tree: &[(&str, &str)]) -> (Vec<SourceFile>, Vec<ProjectFile>) {
-    let (mut files, mut projects) = (Vec::new(), Vec::new());
-    for (id, text) in tree {
-        let (repo, path) = id.split_once(':').unwrap();
-        let (repo, path) = (repo.to_string(), path.to_string());
-        if manifest::is_manifest(&path) {
-            let manifest = Arc::new(manifest::parse(&path, text.as_bytes()).unwrap());
-            projects.push(ProjectFile { repo: repo.clone(), path: path.clone(), manifest });
-        }
-        let outline = Language::of_path(&path)
-            .and_then(|l| outline(l, text.as_bytes(), Detail::Full))
-            .map(Arc::new);
-        files.push(SourceFile { repo, path, outline });
-    }
-    (files, projects)
-}
-
-fn graph(tree: &[(&str, &str)]) -> CodeGraph {
-    let (files, projects) = sources(tree);
-    link(&files, &projects, &[])
-}
-
-/// Non-containment edges as text.
-fn edges(g: &CodeGraph) -> Vec<String> {
-    let mut out: Vec<String> = g
-        .edges
-        .iter()
-        .filter(|e| e.2 != EdgeKind::Contains)
-        .map(|(s, d, k, e)| {
-            let mark = if e.provenance == Provenance::Syntax { "" } else { e.provenance.name() };
-            format!(
-                "{} -{}{}> {}",
-                g.node(s).id(),
-                k.name(),
-                if mark.is_empty() { String::new() } else { format!("/{mark}") },
-                g.node(d).id()
-            )
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-#[track_caller]
-fn has(g: &CodeGraph, wanted: &[&str]) {
-    let all = edges(g);
-    for w in wanted {
-        assert!(all.iter().any(|e| e == w), "missing {w}\nhave:\n{}", all.join("\n"));
-    }
-}
 
 #[test]
 fn python_packages() {
@@ -82,7 +32,7 @@ fn python_packages() {
             "r:src/app/core.py::Impl.work -calls> r:src/app/base.py::Base.shared",
             "r:src/app/core.py::Impl.work -calls> r:src/app/util.py::help_me",
             "r:src/app/core.py::run -calls> r:src/app/core.py::Impl",
-            "r:src/app/core.py::run -calls/inferred> r:src/app/core.py::Impl.work",
+            "r:src/app/core.py::run -calls> r:src/app/core.py::Impl.work",
             "r:src/app/core.py::run -calls/lockfile> ext/pypi:requests",
             "r:tests/test_app.py::test -calls> r:src/app/core.py::run",
             "r: -depends_on/lockfile> ext/pypi:requests",
@@ -115,7 +65,7 @@ fn go_modules_and_vendoring() {
         &[
             "r:main.go -imports> r:srv",
             "r:main.go::main -calls> r:srv/a.go::New",
-            "r:main.go::main -calls/inferred> r:srv/b.go::Server.Serve",
+            "r:main.go::main -calls> r:srv/b.go::Server.Serve",
             "r:main.go::main -calls/vendor> r:vendor/v.io/dep/sub/s.go::Do",
             "r:main.go::main -calls/lockfile> ext/go:n.io/far/v2",
             "r:srv/b.go::Server.Serve -calls> r:srv/b.go::Server.listen",
@@ -160,7 +110,7 @@ fn rust_crates() {
             "r:a/src/other.rs -imports/lockfile> ext/crates:serde",
             "r:b/src/main.rs -imports> r:a/src/deep/inner.rs",
             "r:b/src/main.rs::main -calls> r:a/src/deep/inner.rs::Thing.new",
-            "r:b/src/main.rs::main -calls/inferred> r:a/src/other.rs::Thing.later",
+            "r:b/src/main.rs::main -calls> r:a/src/other.rs::Thing.later",
             "ext/crates:serde -depends_on/lockfile> ext/crates:serde_core",
             "r:a -depends_on/lockfile> ext/crates:serde",
         ],

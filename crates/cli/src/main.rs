@@ -160,7 +160,7 @@ fn run(cli: Cli) -> Result<bool> {
     }
     let here = PathBuf::from(".");
     let out = Out::new(cli.json);
-    if let Command::Index { paths, name, trunk, rebuild, verify } = cli.command {
+    if let Command::Index { paths, name, trunk, rebuild, scip, verify } = cli.command {
         let paths = if paths.is_empty() { vec![here] } else { paths };
         if paths.len() > 1 && cli.db.is_none() {
             bail!("several repositories need a shared index: add --db <file>");
@@ -168,9 +168,12 @@ fn run(cli: Cli) -> Result<bool> {
         if paths.len() > 1 && name.is_some() {
             bail!("--name applies to one repository at a time");
         }
+        if paths.len() > 1 && !scip.is_empty() {
+            bail!("--scip applies to one repository at a time");
+        }
         let target = Target::resolve(cli.db.as_deref(), &paths[0])?;
         let mut store = cgraph_store::open(&target.store)?;
-        let options = Options { name, trunk, rebuild };
+        let options = Options { name, trunk, rebuild, scip };
         let reports: Vec<Report> = paths
             .iter()
             .map(|p| {

@@ -2,6 +2,7 @@
 //!
 //! These are the only source of external packages: cgraph never contacts a registry.
 
+use crate::uses;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -11,6 +12,7 @@ pub enum Ecosystem {
     Crates,
     Go,
     Pypi,
+    Npm,
 }
 
 impl Ecosystem {
@@ -19,13 +21,14 @@ impl Ecosystem {
             Ecosystem::Crates => "crates",
             Ecosystem::Go => "go",
             Ecosystem::Pypi => "pypi",
+            Ecosystem::Npm => "npm",
         }
     }
 
     /// The spelling under which an import would name this package.
     pub fn normalize(self, name: &str) -> String {
         match self {
-            Ecosystem::Go => name.to_string(),
+            Ecosystem::Go | Ecosystem::Npm => name.to_string(),
             Ecosystem::Crates => name.replace('-', "_"),
             Ecosystem::Pypi => name.to_ascii_lowercase().replace(['-', '.'], "_"),
         }
@@ -61,15 +64,32 @@ pub struct Manifest {
     pub provides: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<Package>,
+    /// TypeScript: beginnings of imports, and the directories they stand for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<(String, Vec<String>)>,
 }
 
 pub fn is_manifest(path: &str) -> bool {
     let name = file_name(path);
     matches!(
         name,
-        "go.mod" | "Cargo.toml" | "Cargo.lock" | "pyproject.toml" | "uv.lock" | "poetry.lock"
+        "go.mod"
+            | "Cargo.toml"
+            | "Cargo.lock"
+            | "pyproject.toml"
+            | "uv.lock"
+            | "poetry.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
     ) || path.ends_with("vendor/modules.txt")
+        || is_tsconfig(name)
         || name.starts_with("requirements") && name.ends_with(".txt")
+}
+
+fn is_tsconfig(name: &str) -> bool {
+    name == "jsconfig.json" || name.starts_with("tsconfig") && name.ends_with(".json")
 }
 
 fn file_name(path: &str) -> &str {
@@ -87,6 +107,13 @@ pub fn parse(path: &str, bytes: &[u8]) -> Option<Manifest> {
         "Cargo.lock" => lock_tables(text, Ecosystem::Crates),
         "uv.lock" | "poetry.lock" => lock_tables(text, Ecosystem::Pypi),
         "pyproject.toml" => pyproject(text),
+        "package.json" => package_json(text),
+        "package-lock.json" => package_lock(text),
+        "pnpm-lock.yaml" => Some(npm(None, pnpm_lock(text))),
+        "yarn.lock" => Some(npm(None, yarn_lock(text))),
+        name if is_tsconfig(name) => {
+            Some(Manifest { aliases: uses::tsconfig(path, text), ..npm(None, Vec::new()) })
+        }
         _ => Some(requirements(text)),
     }
 }
@@ -101,6 +128,75 @@ fn package(name: &str, version: Option<String>, direct: bool) -> Package {
         alias: None,
         inherited: false,
     }
+}
+
+fn npm(provides: Option<String>, packages: Vec<Package>) -> Manifest {
+    Manifest { ecosystem: Ecosystem::Npm, provides, packages, aliases: Vec::new() }
+}
+
+fn package_json(text: &str) -> Option<Manifest> {
+    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut names: BTreeSet<&String> = BTreeSet::new();
+    for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        let listed = doc.get(section).and_then(|s| s.as_object());
+        names.extend(listed.into_iter().flat_map(|l| l.keys()));
+    }
+    let provides = doc.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty());
+    let packages = names.into_iter().map(|n| package(n, None, true)).collect();
+    Some(npm(provides.map(str::to_string), packages))
+}
+
+fn package_lock(text: &str) -> Option<Manifest> {
+    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut packages = Vec::new();
+    for (path, entry) in doc.get("packages").and_then(|p| p.as_object()).into_iter().flatten() {
+        // Links lead to packages in this repository.
+        let linked = entry.get("link").and_then(|l| l.as_bool()).unwrap_or(false);
+        if let (Some(i), false) = (path.rfind("node_modules/"), linked) {
+            let version = entry.get("version").and_then(|v| v.as_str()).map(str::to_string);
+            packages.push(package(&path[i + "node_modules/".len()..], version, false));
+        }
+    }
+    Some(npm(None, packages))
+}
+
+/// `name@version`, where the name may start with `@` itself.
+fn at_version(text: &str) -> Option<(&str, &str)> {
+    let at = text.get(1..)?.find('@')? + 1;
+    Some((&text[..at], &text[at + 1..]))
+}
+
+/// The keys below `packages:`, such as `'@scope/name@1.2.3(peer@4.5.6)':`.
+fn pnpm_lock(text: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let lines = text.lines().skip_while(|l| *l != "packages:").skip(1);
+    for line in lines.take_while(|l| l.is_empty() || l.starts_with(' ')) {
+        let Some(key) = line.strip_prefix("  ").filter(|k| !k.starts_with(' ')) else { continue };
+        let key = key.trim_end_matches(':').trim_matches('\'').trim_start_matches('/');
+        if let Some((name, version)) = at_version(key) {
+            let version = version.split('(').next().unwrap_or(version);
+            out.push(package(name, Some(version.to_string()), false));
+        }
+    }
+    out
+}
+
+/// `"@scope/name@^1.0.0", "@scope/name@^1.2.0":` followed by an indented version.
+fn yarn_lock(text: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let mut name = None;
+    for line in text.lines() {
+        if !line.starts_with([' ', '#']) {
+            let first = line.split(',').next().unwrap_or(line).trim_matches(['"', ':']);
+            name = at_version(first).filter(|(_, v)| !v.starts_with("workspace:")).map(|(n, _)| n);
+        } else if let Some(version) = line.trim().strip_prefix("version")
+            && let Some(name) = name.take()
+        {
+            let version = version.trim_matches([':', ' ', '"']).to_string();
+            out.push(package(name, Some(version), false));
+        }
+    }
+    out
 }
 
 fn go_mod(text: &str) -> Manifest {
@@ -132,7 +228,7 @@ fn go_mod(text: &str) -> Manifest {
             _ => {}
         }
     }
-    Manifest { ecosystem: Ecosystem::Go, provides, packages }
+    Manifest { ecosystem: Ecosystem::Go, provides, packages, aliases: Vec::new() }
 }
 
 /// `# module version` headers followed by `## explicit` when the project requires it itself.
@@ -152,7 +248,7 @@ fn go_vendor(text: &str) -> Manifest {
             }
         }
     }
-    Manifest { ecosystem: Ecosystem::Go, provides: None, packages }
+    Manifest { ecosystem: Ecosystem::Go, provides: None, packages, aliases: Vec::new() }
 }
 
 fn cargo_toml(text: &str) -> Option<Manifest> {
@@ -186,6 +282,7 @@ fn cargo_toml(text: &str) -> Option<Manifest> {
             .into_iter()
             .map(|(n, alias, inherited)| Package { alias, inherited, ..package(&n, None, true) })
             .collect(),
+        aliases: Vec::new(),
     })
 }
 
@@ -219,7 +316,7 @@ fn lock_tables(text: &str, ecosystem: Ecosystem) -> Option<Manifest> {
         let version = table.get("version").and_then(|v| v.as_str()).map(str::to_string);
         packages.push(Package { depends_on, ..package(name, version, false) });
     }
-    Some(Manifest { ecosystem, provides: None, packages })
+    Some(Manifest { ecosystem, provides: None, packages, aliases: Vec::new() })
 }
 
 fn pyproject(text: &str) -> Option<Manifest> {
@@ -235,12 +332,12 @@ fn pyproject(text: &str) -> Option<Manifest> {
     for name in table.into_iter().flat_map(|t| t.keys()).filter(|k| *k != "python") {
         packages.push(package(name, None, true));
     }
-    Some(Manifest { ecosystem: Ecosystem::Pypi, provides: None, packages })
+    Some(Manifest { ecosystem: Ecosystem::Pypi, provides: None, packages, aliases: Vec::new() })
 }
 
 fn requirements(text: &str) -> Manifest {
     let packages = text.lines().filter_map(requirement).collect();
-    Manifest { ecosystem: Ecosystem::Pypi, provides: None, packages }
+    Manifest { ecosystem: Ecosystem::Pypi, provides: None, packages, aliases: Vec::new() }
 }
 
 /// PEP 508, as much of it as names a package and an exact pin.
@@ -322,6 +419,29 @@ mod tests {
         assert_eq!(show(&r), ["*flask@3.0.1>", "*click@?>", "*urllib3@2.0>"]);
         let p = parse("pyproject.toml", b"[project]\nname='x'\ndependencies=['a>=1','b']\n[tool.poetry.dependencies]\npython='3'\nc='1'\n").unwrap();
         assert_eq!(show(&p), ["*a@?>", "*b@?>", "*c@?>"]);
+    }
+
+    #[test]
+    fn node() {
+        let m = parse(
+            "package.json",
+            br#"{"name":"@x/a","dependencies":{"b":"^1"},"devDependencies":{"c":"2"}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.provides.as_deref(), Some("@x/a"));
+        assert_eq!(show(&m), ["*b@?>", "*c@?>"]);
+        let l = parse("package-lock.json", br#"{"packages":{"":{},"node_modules/b":{"version":"1.2.0"},"node_modules/b/node_modules/@s/c":{"version":"2.0.0"},"node_modules/a":{"link":true}}}"#).unwrap();
+        assert_eq!(show(&l), ["b@1.2.0>", "@s/c@2.0.0>"]);
+        let p = parse("pnpm-lock.yaml", b"lockfileVersion: '9.0'\npackages:\n\n  '@s/c@2.0.0':\n    resolution: {}\n\n  /b@1.2.0(x@1.0.0):\n    dev: true\nsnapshots:\n  z@1.0.0: {}\n").unwrap();
+        assert_eq!(show(&p), ["@s/c@2.0.0>", "b@1.2.0>"]);
+        let y = parse("yarn.lock", b"# yarn lockfile v1\n\n\"@s/c@^2.0.0\", \"@s/c@^2.1\":\n  version \"2.1.0\"\n  dependencies:\n    b \"1\"\n\nb@1:\n  version: 1.2.0\n\n\"me@workspace:.\":\n  version: 0.0.0-use.local\n").unwrap();
+        assert_eq!(show(&y), ["@s/c@2.1.0>", "b@1.2.0>"]);
+        let t = parse(
+            "web/tsconfig.json",
+            b"{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./src/*\"],},},}",
+        )
+        .unwrap();
+        assert_eq!(t.aliases, [("@/".to_string(), vec!["web/src".to_string()])]);
     }
 
     #[test]

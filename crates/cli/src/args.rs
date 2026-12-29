@@ -43,6 +43,10 @@ pub enum Command {
         /// Start over from nothing
         #[arg(long)]
         rebuild: bool,
+        /// SCIP index of the repository, for links as a compiler sees them. Holds for each file
+        /// until it changes
+        #[arg(long, value_name = "FILE")]
+        scip: Vec<PathBuf>,
         /// Then prove the result equal to a rebuild
         #[arg(long)]
         verify: bool,

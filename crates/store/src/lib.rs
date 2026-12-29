@@ -192,7 +192,8 @@ pub fn is_postgres(target: &str) -> bool {
 
 impl Snapshot {
     /// Content digest, independent of how the store got here: row ids, insertion order and
-    /// batching do not show. Two stores with equal digests answer every query alike.
+    /// batching do not show. Two stores with equal digests answer every query alike, but for
+    /// what a supplied index adds.
     pub fn digest(&self) -> u128 {
         let mut h = blake3::Hasher::new();
         // `Debug` of plain data is canonical here: field order is fixed, strings are
@@ -206,7 +207,15 @@ impl Snapshot {
             "{name:?} {extractor} {trunk_name:?} {trunk_pinned} {trunk:?} {boundary:?} {heads:?}"
         ));
         self.commits.iter().for_each(|c| feed(format!("{c:?}")));
-        self.files.iter().for_each(|f| feed(format!("{f:?}")));
+        for f in &self.files {
+            // What someone supplied is not in git, so no rebuild can come up with it.
+            let supplied = f.outline.as_ref().is_some_and(|o| o.names.is_some());
+            let bare = supplied.then(|| {
+                let outline = f.outline.clone().map(|o| Outline { names: None, ..o });
+                File { outline, ..f.clone() }
+            });
+            feed(format!("{:?}", bare.as_ref().unwrap_or(f)));
+        }
         let mut out = [0; 16];
         h.finalize_xof().fill(&mut out);
         u128::from_le_bytes(out)

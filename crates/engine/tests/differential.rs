@@ -67,9 +67,9 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     let b = || 0u8..4;
     prop_oneof![
-        6 => (b(), 0u8..3, 0u8..3, any::<u8>()).prop_map(|(branch, file, function, value)| Op::Edit { branch, file, function, value }),
-        2 => (b(), 0u8..3, 0u8..3).prop_map(|(branch, file, function)| Op::Toggle { branch, file, function }),
-        1 => (b(), 0u8..3).prop_map(|(branch, file)| Op::MoveFile { branch, file }),
+        6 => (b(), 0u8..4, 0u8..3, any::<u8>()).prop_map(|(branch, file, function, value)| Op::Edit { branch, file, function, value }),
+        2 => (b(), 0u8..4, 0u8..3).prop_map(|(branch, file, function)| Op::Toggle { branch, file, function }),
+        1 => (b(), 0u8..4).prop_map(|(branch, file)| Op::MoveFile { branch, file }),
         1 => (b(), any::<u8>()).prop_map(|(branch, value)| Op::Binary { branch, value }),
         3 => (b(), b()).prop_map(|(from, to)| Op::Fork { from, to }),
         2 => (b(), b()).prop_map(|(from, into)| Op::Merge { from, into }),
@@ -82,12 +82,16 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-const LANGS: [&str; 3] = ["py", "go", "rs"];
+const LANGS: [&str; 4] = ["py", "go", "rs", "ts"];
 
 fn function(lang: usize, f: u8, value: u8) -> String {
     match lang {
         0 => format!("def f{f}(x):\n    return f{}(x + {value}) * {f}\n", (f + 1) % 3),
         1 => format!("func f{f}(x int) int {{\n\treturn f{}(x + {value}) * {f}\n}}\n", (f + 1) % 3),
+        3 => format!(
+            "function f{f}(x: number) {{\n  return f{}(x + {value}) * {f};\n}}\n",
+            (f + 1) % 3
+        ),
         _ => format!("fn f{f}(x: u8) -> u8 {{\n    f{}(x + {value}) * {f}\n}}\n", (f + 1) % 3),
     }
 }
@@ -99,7 +103,7 @@ fn edit(files: &mut Files, file: u8, f: u8, value: Option<u8>) {
     let suffix = format!(".{}", LANGS[lang]);
     let path = files.keys().find(|p| p.ends_with(&suffix)).cloned().unwrap_or(format!("m{suffix}"));
     let old = files.remove(&path).unwrap_or_default();
-    let heads = ["def f", "func f", "fn f"];
+    let heads = ["def f", "func f", "fn f", "function f"];
     let mut have: Vec<(u8, String)> = Vec::new();
     for chunk in old.split(heads[lang]).skip(1) {
         have.push((chunk.as_bytes()[0] - b'0', format!("{}{chunk}", heads[lang])));
@@ -123,7 +127,7 @@ impl World {
     fn new() -> World {
         let s = Scratch::new();
         let mut f = Files::new();
-        (0..3).for_each(|file| (0..3).for_each(|func| edit(&mut f, file, func, Some(func))));
+        (0..4).for_each(|file| (0..3).for_each(|func| edit(&mut f, file, func, Some(func))));
         let root = s.commit(&[], &f, "init");
         s.branch("trunk", root);
         World { s, tips: [Some(root), None, None, None] }

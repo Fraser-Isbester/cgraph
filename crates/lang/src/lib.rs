@@ -19,6 +19,8 @@ pub mod highlight;
 pub mod link;
 pub mod manifest;
 pub mod outline;
+pub mod scip;
 mod stdlib;
 pub mod unit;
 pub mod uses;
+mod value;

@@ -16,6 +16,7 @@ use cgraph_core::revert::{self, Reverts, Transition};
 use cgraph_core::{CommitIx, KeyIx};
 use cgraph_lang::link::{self, CodeGraph, ProjectFile, SourceFile, node_id};
 use cgraph_lang::outline::Language;
+use cgraph_lang::scip;
 use cgraph_store::{Commit, Oid, Repo, Snapshot, Store};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -137,7 +138,18 @@ impl Model {
                 });
             }
         }
-        let mut graph = link::link(&files, &projects, &[]);
+        let providers: Vec<scip::Provider> = snapshots
+            .iter()
+            .map(|s| {
+                let own = files.iter().filter(|f| f.repo == s.repo.name);
+                let names = own
+                    .filter_map(|f| Some((f.path.as_str(), f.outline.as_ref()?.names.as_ref()?)));
+                scip::Provider { repo: &s.repo.name, files: names.collect() }
+            })
+            .filter(|p| !p.files.is_empty())
+            .collect();
+        let providers: Vec<&dyn link::EdgeProvider> = providers.iter().map(|p| p as _).collect();
+        let mut graph = link::link(&files, &projects, &providers);
         let mut events = Vec::new();
         let mut pending = HashSet::new();
         let mut repos = Vec::new();

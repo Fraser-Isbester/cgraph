@@ -441,22 +441,13 @@ impl Index {
 
     /// The `paths` of a `tsconfig.json`.
     pub fn add_tsconfig(&mut self, repo: usize, path: &str, text: &str) {
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&without_comments(text)) else {
-            return;
-        };
-        let Some(options) = doc.get("compilerOptions") else { return };
-        let base = options.get("baseUrl").and_then(|b| b.as_str()).unwrap_or(".");
-        let Some(base) = join(parent(path), base) else { return };
-        for (key, targets) in options.get("paths").and_then(|p| p.as_object()).into_iter().flatten()
-        {
-            let targets = targets.as_array().into_iter().flatten().filter_map(|t| t.as_str());
-            let targets = targets.filter_map(|t| join(&base, t.trim_end_matches('*')));
-            let (prefix, targets) = (key.trim_end_matches('*'), targets.collect());
-            // `*` alone stands for every package there is.
-            if !prefix.is_empty() {
-                self.aliases.push((repo, parent(path).into(), prefix.into(), targets));
-            }
-        }
+        self.add_aliases(repo, parent(path), tsconfig(path, text));
+    }
+
+    /// Beginnings of imports, for the files in `dir`.
+    pub fn add_aliases(&mut self, repo: usize, dir: &str, aliases: Vec<(String, Vec<String>)>) {
+        let aliases = aliases.into_iter().map(|(p, targets)| (repo, dir.to_string(), p, targets));
+        self.aliases.extend(aliases);
         // The configuration nearest to a file decides, and in it the longest prefix.
         self.aliases.sort_by_key(|(_, d, p, _)| std::cmp::Reverse((d.len(), p.len())));
     }
@@ -670,6 +661,27 @@ fn is_within(path: &str, dir: &str) -> bool {
 fn nearest(repo: usize, from: &str, found: &[(usize, String)]) -> Option<(usize, String)> {
     let shared = |p: &str| p.split('/').zip(from.split('/')).take_while(|(a, b)| a == b).count();
     found.iter().max_by_key(|(r, p)| (*r == repo, shared(p))).cloned()
+}
+
+/// The `paths` of a `tsconfig.json`: beginnings of imports and what they stand for.
+pub(crate) fn tsconfig(path: &str, text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&without_comments(text)) else {
+        return out;
+    };
+    let Some(options) = doc.get("compilerOptions") else { return out };
+    let base = options.get("baseUrl").and_then(|b| b.as_str()).unwrap_or(".");
+    let Some(base) = join(parent(path), base) else { return out };
+    for (key, targets) in options.get("paths").and_then(|p| p.as_object()).into_iter().flatten() {
+        let targets = targets.as_array().into_iter().flatten().filter_map(|t| t.as_str());
+        let targets = targets.filter_map(|t| join(&base, t.trim_end_matches('*')));
+        let prefix = key.trim_end_matches('*');
+        // `*` alone stands for every package there is.
+        if !prefix.is_empty() {
+            out.push((prefix.to_string(), targets.collect()));
+        }
+    }
+    out
 }
 
 /// JSON as TypeScript reads it: with comments and trailing commas.
