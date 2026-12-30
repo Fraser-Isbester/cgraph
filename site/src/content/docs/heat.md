@@ -51,8 +51,8 @@ less as cooling down. A symbol with no heat at the longer half-life has no trend
 
 ## Risk
 
-Risk is heat on all branches (dev) times log₂(1 + direct users), where a direct user is a symbol
-that calls or imports this one. A symbol nothing uses has a risk of 0. It is a sorting aid for
+Risk is heat on all branches (dev) times log₂(1 + direct users), where a direct user is something
+that depends on it directly. Code that nothing uses has a risk of 0. It is a sorting aid for
 reviews, not a probability of anything.
 
 ## Integer arithmetic
