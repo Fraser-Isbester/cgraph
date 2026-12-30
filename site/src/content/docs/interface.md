@@ -1,10 +1,11 @@
 ---
 title: The web interface
-description: How to read the map, and what the other pages show.
+description: Start the web interface, read the map, export it as static files and control who can reach it.
 ---
 
-`cgraph serve` opens a read-only page on your own machine. It follows your repository: commit or
-fetch, and within a couple of seconds the page updates and a ripple marks what changed.
+`cgraph serve` serves a read-only page on your own machine, at `http://127.0.0.1:7420` unless you
+pass `--port`. It follows your repository: commit or fetch, and within a couple of seconds the page
+updates and a ripple marks what changed. `--no-watch` turns that off.
 
 ## The map
 
@@ -54,9 +55,11 @@ The map needs WebGL 2. The other pages do not.
 
 ## The other pages
 
-- **Hot** is the ranking as a table, by symbol, file or directory.
+- **Hot** is the ranking as a table, by symbol, file or directory. [Heat](/labs/cgraph/heat/)
+  explains the numbers.
 - **Branches** lists unlanded work and where it overlaps.
-- **Flow** has throughput, cycle time, reverts, growth, and files that change together.
+- **Flow** has throughput, cycle time, reverts, growth, and files that change together. See
+  [Flow](/labs/cgraph/flow/).
 
 ## Static export
 
@@ -64,9 +67,9 @@ The map needs WebGL 2. The other pages do not.
 cgraph export ./site-dir
 ```
 
-writes the same interface as static files, with the data in them. It needs a web server but no cgraph. It answers for a half-life of 14 days, and has no
-source view. An export contains symbol names, commit
-subjects and author names, but no source code and no email addresses.
+This writes the same interface as static files, with the data in them. It needs a web server but
+no cgraph. It answers for a half-life of 14 days and has no source view. An export contains symbol
+names, commit subjects and author names, but no source code and no email addresses.
 
 ## Access
 
@@ -78,5 +81,7 @@ something that checks who they are:
 ```sh
 cgraph serve --host 0.0.0.0 --allow-host cgraph.internal.example
 ```
+
+`--allow-host` can be given more than once.
 
 The live page can show source code. There is no login.
