@@ -1,10 +1,13 @@
 ---
 import Entry from "labs/theme/Entry.astro";
-import { getImage, Image } from "astro:assets";
+import { getImage } from "astro:assets";
 import map from "../assets/map.jpg";
 import phone from "../assets/map-phone.jpg";
 
 const card = await getImage({ src: map, width: 1200, format: "jpg" });
+// One <img>, so only the capture that fits the screen is downloaded and it need not be lazy.
+const wide = await getImage({ src: map, widths: [1152, 2304], quality: 85 });
+const narrow = await getImage({ src: phone, widths: [390, 780] });
 const alt =
   "cgraph's map of its own code. Circles are files and the dots in them are functions; recently changed ones are orange to white. A list ranks the most active.";
 ---
@@ -15,12 +18,29 @@ const alt =
   image={card.src}
 >
   <p>
-    cgraph works out which functions each commit changed and what depends on them. Run <code>cgraph serve</code> in a
-    repository to open the map.
+    cgraph works out which functions and types each commit changed and what depends on them. Run
+    <code>cgraph serve</code> in a repository to open the map.
   </p>
-  <Fragment slot="picture">
-    <Image class="wide" src={map} widths={[1152, 2304]} sizes="(max-width: 74rem) 95vw, 72rem" quality={85} alt={alt} />
-    <Image class="narrow" src={phone} widths={[390, 780]} sizes="95vw" alt={alt} />
-  </Fragment>
+  <picture slot="picture">
+    <source
+      media="(max-width: 40rem)"
+      type="image/webp"
+      srcset={narrow.srcSet.attribute}
+      sizes="95vw"
+      width={phone.width}
+      height={phone.height}
+    />
+    <img
+      src={wide.src}
+      srcset={wide.srcSet.attribute}
+      sizes="(max-width: 74rem) 95vw, 72rem"
+      width={map.width}
+      height={map.height}
+      alt={alt}
+      loading="eager"
+      fetchpriority="high"
+      decoding="async"
+    />
+  </picture>
   <Fragment slot="caption">cgraph's own repository. Lighter dots are functions with more recent changes.</Fragment>
 </Entry>
