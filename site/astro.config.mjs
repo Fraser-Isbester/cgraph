@@ -6,7 +6,7 @@ export default defineConfig(
     sidebar: [
       { label: "Guides", items: ["start", "interface", "agents", "fused"] },
       { label: "Concepts", items: ["heat", "content", "flow", "design"] },
-      { label: "Reference", items: ["cli"] },
+      { label: "Reference", items: ["cli", "errors"] },
     ],
   }),
 );

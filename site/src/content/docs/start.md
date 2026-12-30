@@ -14,12 +14,15 @@ With [Homebrew](https://brew.sh) on macOS or Linux:
 brew install --cask fraser-isbester/tap/cgraph
 ```
 
-Or with the install script (downloads a release for Linux or macOS, verifies its checksum and puts
-it in `~/.local/bin`):
+Or with the install script, which downloads a release for Linux or macOS, verifies its checksum and
+puts it in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Fraser-Isbester/cgraph/main/scripts/install.sh | sh
 ```
+
+Set `CGRAPH_BIN` to install into another directory and `CGRAPH_VERSION` to pick a release. The
+script tells you if the directory is not on your `PATH`.
 
 Windows archives are on the
 [releases page](https://github.com/Fraser-Isbester/cgraph/releases). Each archive also carries a
@@ -41,6 +44,8 @@ Inside a repository:
 cgraph hot            # what is being worked on
 cgraph serve          # the same, as a map: http://127.0.0.1:7420
 ```
+
+To run against a repository elsewhere, add `-C <dir>`.
 
 There is no setup step. The first command builds the index and later ones bring it up to date
 with whatever you have fetched or committed. The index lives in `.git/cgraph/`, so it never shows
@@ -78,3 +83,11 @@ A shallow clone works but only knows the history it has, and the oldest commit i
 as a starting point, not as a burst of activity. Fetch everything for useful numbers; in GitHub
 Actions that is `fetch-depth: 0`. Partial clones (`--filter=blob:none`) are refused, because
 reading a missing file would need the network.
+
+## Next
+
+- [The web interface](/labs/cgraph/interface/): how to read the map.
+- [Coding agents](/labs/cgraph/agents/): connect an agent over MCP.
+- [Multiple repositories](/labs/cgraph/fused/): several repositories in one index.
+- [Heat](/labs/cgraph/heat/): what the numbers mean.
+- [Command reference](/labs/cgraph/cli/): every command and flag.

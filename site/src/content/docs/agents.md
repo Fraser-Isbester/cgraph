@@ -4,7 +4,8 @@ description: Connect a coding agent to cgraph over the Model Context Protocol.
 ---
 
 `cgraph mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over standard
-input and output. For Claude Code:
+input and output. The agent needs `cgraph` on its `PATH`, and has to start it inside the repository
+or with `-C <dir>`. For Claude Code:
 
 ```sh
 claude mcp add cgraph -- cgraph mcp
@@ -52,3 +53,5 @@ Every command that answers a question takes `--json`, with the same content and 
 cgraph graph parse_config --json
 cgraph hot --view delta --level file --json
 ```
+
+The [command reference](/labs/cgraph/cli/) lists every command and flag.

@@ -12,7 +12,7 @@ cgraph serve
 ```
 
 From then on every command that uses this index covers all of them, and catches up with all of
-them.
+them. `--db <file>` on a command does the same as `CGRAPH_DB`.
 
 ## Edges between repositories
 
@@ -55,6 +55,8 @@ updated. Machines that query need no clones if they pass `--frozen`.
 cgraph index --verify     # exit code 1 if the index does not match a rebuild
 cgraph contention --json  # collisions between open branches
 ```
+
+CI needs full history. See [CI clones](/labs/cgraph/start/#ci-clones).
 
 To leave the web server and its dependencies out of the build:
 
