@@ -39,7 +39,8 @@ Crossings are found between repositories in a shared index too, with branches wr
 
 Branches stacked on each other do not contend over the commits they share, and neither do branches
 that carry the same cherry-pick. Branches whose last commit is more than 90 days before the newest
-one are stale and left out.
+one are stale and left out. Of the rest, at most the 200 with the newest last commits are compared
+in each repository.
 
 ## Coupling
 
