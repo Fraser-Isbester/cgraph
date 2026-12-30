@@ -59,7 +59,7 @@ The map needs WebGL 2. The other pages do not.
   explains the numbers.
 - **Branches** lists unlanded work and where it overlaps.
 - **Flow** has throughput, cycle time, reverts, growth, and files that change together. See
-  [Flow](/labs/cgraph/flow/).
+  [Flow and contention](/labs/cgraph/flow/).
 
 ## Static export
 
