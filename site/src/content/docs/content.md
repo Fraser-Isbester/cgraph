@@ -1,10 +1,11 @@
 ---
 title: What counts as a change
-description: Structural hashes, moves, reverts and squashes.
+description: How cgraph decides that a commit changed a symbol, using structural hashes, and how it follows renames, reverts and squashes.
 ---
 
 cgraph parses every version of a file with [tree-sitter](https://tree-sitter.github.io) and hashes
-each symbol. The hash covers the shape and the tokens of the code. It leaves out:
+each symbol: a function, method, class or other named definition. This structural hash covers the
+shape and the tokens of the code. It leaves out:
 
 - whitespace, line breaks and trailing commas that a formatter would move
 - comments and docstrings
@@ -12,7 +13,8 @@ each symbol. The hash covers the shape and the tokens of the code. It leaves out
 - the bodies of symbols nested in it, which have hashes of their own
 
 Two versions with the same hash are the same code, and a commit between them did not change the
-symbol. Editing a method changes the method and not its class.
+symbol. Editing a method changes the method and not its class. Only a change counted this way adds
+[heat](/labs/cgraph/heat/).
 
 In languages that cgraph does not parse, a file is one symbol, and any difference counts. Files
 over 1 MiB are treated the same way.
@@ -22,8 +24,8 @@ over 1 MiB are treated the same way.
 When a symbol disappears and one with the same hash appears in the same commit, it was renamed or
 moved. Its history and heat go with it. Whole files that moved unchanged are matched first, then
 symbols that kept their name, then symbols that kept only their body. A match must be unique on
-both sides, so two identical helpers are never confused, and very short symbols are not matched by
-body alone.
+both sides, so two identical helpers are never confused, and symbols shorter than 16 tokens are not
+matched by body alone.
 
 A commit from a branch that had not seen the rename yet still counts for the symbol under its new
 name, whichever came first by the clock.
@@ -50,7 +52,8 @@ restoration is often ordinary work, and with release branches merged in turn it 
 
 ## Squashes and rebases
 
-A branch is landed when trunk contains its tip, or when some trunk commit makes exactly the change
+Landed work counts once in [heat](/labs/cgraph/heat/) and gets a cycle time in
+[flow](/labs/cgraph/flow/). A branch is landed when trunk contains its tip, or when some trunk commit makes exactly the change
 that the whole branch makes, or when each of its commits has a twin on trunk. Changes are compared
 by the lines added and removed and by the symbols those lines are in, not by line number or by
 the lines around them. That is a little more forgiving of a rebase than `git patch-id`.

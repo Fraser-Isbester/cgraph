@@ -18,24 +18,27 @@ which is what makes its proofs apply to the code that ships.
 
 The store holds facts and nothing derived: commits, what each one changed, branch tips and file
 outlines. Heat, reverts, contention and the graph are computed when asked, from the facts, so a
-better definition never needs a migration.
+better definition never needs a migration. The definitions are on the concept pages:
+[heat](/labs/cgraph/heat/), [what counts as a change](/labs/cgraph/content/) and
+[flow and contention](/labs/cgraph/flow/).
 
 ## Decisions
 
 **Cycle time comes from git alone.** The plan left open whether to import pull request metadata to
 see squash merges. cgraph matches squashes by content, says how much of the arriving work its
-number covers, and leaves the rest unmeasured. Importing metadata would add a second source of truth to save a number
-whose coverage is already reported.
+number covers, and leaves the rest unmeasured. Importing metadata would add a second source of
+truth to save a number whose coverage is already reported.
 
-**The map is interactive.** The alternative was a ranked table with small graphs.
-Seeing where activity sits in the structure is the reason to have a graph at all. All map heat is computed in
+**The map is interactive.** The alternative was a ranked table with small graphs. Seeing where
+activity sits in the structure is the reason to have a graph at all. All map heat is computed in
 the browser from raw events, so moving through time needs no server.
 
 **Proofs cover arithmetic; tests cover the graph algorithms.** Bounded model checking suits integer
 arithmetic and merge algebra. It does not cope with code that allocates and hashes, so the graph
 algorithms are checked against naive models on every small commit graph instead.
 
-**Trunk is never inferred from a branch name.** It comes from configuration, the remote's default or the current branch.
+**Trunk is never inferred from a branch name.** It is, in order: the branch you name, `cgraph.trunk`
+in git config, the remote's default branch (`origin` first), or the current branch.
 
 **Symbols are tracked across renames.** A rename is recorded as a move at a commit, and the
 past is read through it. Nothing stored is rewritten.
@@ -45,7 +48,7 @@ past is read through it. Nothing stored is rewritten.
 | Always true | How it is held |
 | --- | --- |
 | `dev ≥ ci` for every symbol | By construction: the difference is what is stored. Proven with Kani |
-| Order and grouping of events never change heat | Integer addition. Proven with Kani |
+| Order and grouping of events never change heat | Integer addition in fixed point with 32 fractional bits. Proven with Kani |
 | Decay never amplifies and never overflows | Proven with Kani for all inputs; monotonic in age by an exhaustive sweep |
 | One commit adds at most 8 units of heat | Proven with Kani |
 | Combining evidence for an edge can only strengthen it | A semilattice. Laws proven with Kani |
@@ -57,8 +60,8 @@ past is read through it. Nothing stored is rewritten.
 | The same commits give the same answers | No clock, no randomness, no hash order in any result |
 
 `cgraph verify` runs the last checks that make sense on your own data: referential integrity,
-conservation of heat, `dev ≥ ci`, and a rebuild from scratch compared by digest. Two indexes of the same refs
-have the same digest whatever path led to them.
+conservation of heat, `dev ≥ ci`, and a rebuild from scratch compared by digest. Two indexes of the
+same refs have the same digest whatever path led to them.
 
 ## Extension points
 
