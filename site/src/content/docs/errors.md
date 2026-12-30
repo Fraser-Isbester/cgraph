@@ -24,6 +24,10 @@ When cgraph cannot run, it prints one message on standard error, starting with `
 exits with code 2. A check that ran and found a difference exits with code 1 instead. A closed
 pipe, as in `cgraph hot | head`, is not an error.
 
+A command line that cannot be read, such as an unknown option or a value that is not a duration,
+is reported before cgraph runs. That message starts with `error:` and names the option, and the
+exit code is also 2.
+
 ## Messages
 
 The text in each heading is the part of the message that stays the same.
