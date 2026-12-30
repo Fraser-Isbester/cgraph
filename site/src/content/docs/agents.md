@@ -4,8 +4,8 @@ description: Connect a coding agent to cgraph over the Model Context Protocol.
 ---
 
 `cgraph mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over standard
-input and output. The agent must start it where `cgraph` is on the `PATH` and inside the repository,
-or with `-C <dir>` or `CGRAPH_DB` pointing at an index. For Claude Code:
+input and output. The agent needs `cgraph` on its `PATH`, and has to start it inside the repository
+or with `-C <dir>`. For Claude Code:
 
 ```sh
 claude mcp add cgraph -- cgraph mcp

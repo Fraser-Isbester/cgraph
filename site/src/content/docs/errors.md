@@ -1,6 +1,8 @@
 ---
 title: Errors and settings
 description: Where the index is kept, the environment variables cgraph reads, and what each error message means.
+tableOfContents:
+  maxHeadingLevel: 2
 ---
 
 ## Where the index is kept
