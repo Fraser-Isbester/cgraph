@@ -145,8 +145,10 @@ fn go_vendor(text: &str) -> Manifest {
             }
         } else if let Some(header) = line.strip_prefix("# ") {
             let mut words = header.split_whitespace();
-            if let (Some(name), Some(version)) = (words.next(), words.next()) {
-                let mut p = package(name, Some(version.to_string()), false);
+            if let (Some(name), Some(second)) = (words.next(), words.next()) {
+                // A replacement can be listed again without a version: # module => target.
+                let version = (second != "=>").then(|| second.to_string());
+                let mut p = package(name, version, false);
                 p.vendored = true;
                 packages.push(p);
             }
@@ -256,9 +258,11 @@ fn requirement(line: &str) -> Option<Package> {
     if name.is_empty() {
         return None;
     }
-    let version = rest.split_once("==").map(|(_, v)| {
+    // An environment marker can have its own equality test.
+    let spec = rest.split(';').next()?;
+    let version = spec.split_once("==").map(|(_, v)| {
         v.trim_start_matches('=')
-            .split([';', ',', ' ', '\\'])
+            .split([',', ' ', '\\'])
             .find(|s| !s.is_empty())
             .unwrap_or_default()
             .to_string()
@@ -305,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn go_vendor_replacements_keep_only_the_original_version() {
+        let v = parse(
+            "vendor/modules.txt",
+            b"# example.com/lib v1.2.3 => ../lib\n## explicit; go 1.22\nexample.com/lib/pkg\n\
+              # example.com/lib => ../lib\n\
+              # example.com/alt => example.org/fork v2.0.0\n## explicit\n",
+        )
+        .unwrap();
+        assert_eq!(
+            show(&v),
+            ["*example.com/lib@v1.2.3>", "example.com/lib@?>", "*example.com/alt@?>"]
+        );
+        assert!(v.packages.iter().all(|p| p.vendored));
+    }
+
+    #[test]
     fn cargo() {
         let m = parse("Cargo.toml", b"[package]\nname = \"my-lib\"\n[dependencies]\nserde = \"1\"\nx = { package = \"real-x\", version = \"1\" }\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n").unwrap();
         assert_eq!(m.provides.as_deref(), Some("my_lib"));
@@ -322,6 +342,24 @@ mod tests {
         assert_eq!(show(&r), ["*flask@3.0.1>", "*click@?>", "*urllib3@2.0>"]);
         let p = parse("pyproject.toml", b"[project]\nname='x'\ndependencies=['a>=1','b']\n[tool.poetry.dependencies]\npython='3'\nc='1'\n").unwrap();
         assert_eq!(show(&p), ["*a@?>", "*b@?>", "*c@?>"]);
+    }
+
+    #[test]
+    fn python_environment_markers_are_not_pins() {
+        let r = parse(
+            "requirements.txt",
+            b"requests>=2; python_version == '3.12'\n\
+              colorama;sys_platform=='win32'\n\
+              httpx[http2] == 0.28.1 ; python_version == '3.11'\n",
+        )
+        .unwrap();
+        assert_eq!(show(&r), ["*requests@?>", "*colorama@?>", "*httpx@0.28.1>"]);
+        let p = parse(
+            "pyproject.toml",
+            b"[project]\ndependencies = [\"requests[security]>=2; python_version == '3.12'\"]\n",
+        )
+        .unwrap();
+        assert_eq!(show(&p), ["*requests@?>"]);
     }
 
     #[test]
