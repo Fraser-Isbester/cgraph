@@ -92,6 +92,20 @@ fn python_packages() {
 }
 
 #[test]
+fn python_private_and_retired_modules_are_not_external_packages() {
+    let g = graph(&[(
+        "r:main.py",
+        "import _thread, _io, _sqlite3, cgi, telnetlib, audioop, distutils, __future__, _third_party\n",
+    )]);
+    assert!(g.find("ext/pypi:_third_party").is_some());
+    for name in
+        ["_thread", "_io", "_sqlite3", "cgi", "telnetlib", "audioop", "distutils", "__future__"]
+    {
+        assert!(g.find(&format!("ext/pypi:{name}")).is_none(), "{name}");
+    }
+}
+
+#[test]
 fn go_modules_and_vendoring() {
     let g = graph(&[
         ("r:go.mod", "module x.io/app\nrequire v.io/dep v1.0.0\nrequire n.io/far/v2 v2.1.0\n"),
